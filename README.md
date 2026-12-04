@@ -2,7 +2,7 @@
 
 # ChatGPT Multi-Accounts
 
-**Use several ChatGPT accounts at the same time** in the **ChatGPT desktop app** on one Mac.
+**Use several ChatGPT accounts at the same time** in the **ChatGPT desktop app** on one Mac or Windows PC.
 
 Each account gets its own ChatGPT window, signed in on its own, running right next to your main ChatGPT. Chat with your work account in one window while a task runs on your personal account in another, and keep a client's account open in a third. There is no switching back and forth: nothing is swapped, signed out or restarted, and every account stays signed in for as long as you like.
 
