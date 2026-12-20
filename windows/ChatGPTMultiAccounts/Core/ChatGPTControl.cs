@@ -14,6 +14,8 @@ public interface IChatGPTControl
     int? MainPid();
     /// <summary>The copy of ChatGPT running on an account's window data folder, if one runs.</summary>
     int? PidUsing(string dataFolder);
+    /// <summary>Check again before changing local sessions. A null folder denotes the main ChatGPT.</summary>
+    bool ClosedForSync(string? folder) => (folder == null ? MainPid() : PidUsing(folder)) == null;
     /// <summary>Whether any copy of ChatGPT runs, the main one or an account's.</summary>
     bool AnyInstanceRunning();
     /// <summary>Asks one copy of ChatGPT to quit, as Windows does when it signs out, and waits until it and its
@@ -109,6 +111,13 @@ public sealed class SystemChatGPTControl : IChatGPTControl
 
     public bool AnyInstanceRunning() => Processes().Count > 0;
 
+    public bool ClosedForSync(string? folder)
+    {
+        string? normalized = folder == null ? null : Files.Normalize(folder);
+        return !Processes(fresh: true).Any(p => normalized == null ? p.IsMainIn(mainData)
+            : normalized.Equals(p.DataFolder, StringComparison.OrdinalIgnoreCase));
+    }
+
     public bool Quit(int pid, TimeSpan timeout)
     {
         var target = Processes(fresh: true).FirstOrDefault(p => p.Pid == pid);
@@ -195,6 +204,14 @@ static class Native
     delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr lParam);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+
+    // Sample only the foreground process ID. No window text, keyboard hook or input events.
+    public static int ForegroundPid()
+    {
+        var window = GetForegroundWindow();
+        return window != IntPtr.Zero && GetWindowThreadProcessId(window, out uint pid) != 0 ? (int)pid : 0;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);

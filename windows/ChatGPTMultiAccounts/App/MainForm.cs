@@ -19,23 +19,28 @@ sealed class MainForm : Form
         Padding = new Padding(20, 16, 20, 20),
     };
     readonly NotifyIcon tray = new();
-    readonly System.Windows.Forms.Timer timer = new() { Interval = 2000 };
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     readonly System.Windows.Forms.Timer sizeTimer = new() { Interval = 600_000 };
     readonly ToolTip tips = new();
     string drawn = "";
     bool quitting;
+    bool fitOnOpen = true;
+    int startingHeight;
+    int lastFitCount = -1;
+    int lastSizeCount = -1;
 
     public MainForm(AppModel model, bool startHidden, bool live = true)
     {
         this.model = model;
         Text = "ChatGPT Multi-Accounts";
         Icon = Theme.AppIcon();
+        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = Theme.Body;
         BackColor = Theme.Window;
         ForeColor = Theme.Text;
-        ClientSize = new Size(820, 580);
-        MinimumSize = new Size(700, 440);
+        ClientSize = new Size(960, 660);
+        MinimumSize = new Size(580, 420);
         StartPosition = FormStartPosition.CenterScreen;
         Prompt.Owner = this;
 
@@ -50,10 +55,11 @@ sealed class MainForm : Form
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
 
         model.Changed += Render;
-        timer.Tick += (_, _) => model.Refresh();
+        timer.Tick += (_, _) => model.Poll();
         sizeTimer.Tick += (_, _) => model.RefreshSizes();
         Load += (_, _) =>
         {
+            startingHeight = Height;
             if (!live) return;
             model.Refresh();
             model.RefreshSizes();
@@ -61,27 +67,21 @@ sealed class MainForm : Form
             sizeTimer.Start();
             if (startHidden) BeginInvoke(Hide);
         };
+        Shown += (_, _) => FitOpeningHeight();
+        ResizeBegin += (_, _) => fitOnOpen = false;
         Render();
     }
 
     Control BuildHeader()
     {
-        var header = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top, Height = 84, ColumnCount = 6, RowCount = 1, Padding = new Padding(20, 16, 20, 12),
-            BackColor = Theme.Card,
-        };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 4; i++) header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var icon = new PictureBox { Image = new Icon(Theme.AppIcon(), 48, 48).ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(48, 48), Margin = new Padding(0, 2, 12, 0) };
-        var titles = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 0) };
-        titles.Controls.Add(headline);
-        titles.Controls.Add(subheadline);
+        var header = new Panel { Dock = DockStyle.Top, BackColor = Theme.Card };
+        var icon = new PictureBox { Image = new Icon(Theme.AppIcon(), 64, 64).ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom };
+        var buttons = new FlowLayoutPanel { WrapContents = true, Margin = Padding.Empty };
         foreach (var b in new[] { closeAllButton, openAllButton, addButton, settingsButton })
         {
             Theme.StyleButton(b, prominent: b == addButton);
-            b.Margin = new Padding(8, 10, 0, 0);
+            b.Margin = new Padding(0, 0, 8, 5);
+            buttons.Controls.Add(b);
         }
         tips.SetToolTip(closeAllButton, "Quit every account's window. The main ChatGPT keeps running.");
         tips.SetToolTip(openAllButton, "Open every signed-in account, each in its own ChatGPT window, and the main ChatGPT.");
@@ -89,12 +89,37 @@ sealed class MainForm : Form
         openAllButton.Click += (_, _) => model.OpenAll();
         addButton.Click += (_, _) => model.Add();
         settingsButton.Click += (_, _) => ShowSettings();
-        header.Controls.Add(icon, 0, 0);
-        header.Controls.Add(titles, 1, 0);
-        header.Controls.Add(closeAllButton, 2, 0);
-        header.Controls.Add(openAllButton, 3, 0);
-        header.Controls.Add(addButton, 4, 0);
-        header.Controls.Add(settingsButton, 5, 0);
+        headline.UseMnemonic = subheadline.UseMnemonic = false;
+        header.Controls.AddRange(new Control[] { icon, headline, subheadline, buttons });
+        void Fit()
+        {
+            int Px(int units) => header.LogicalToDeviceUnits(units);
+            int pad = Px(20), gap = Px(12), left = pad + Px(60);
+            int available = Math.Max(Px(180), header.ClientSize.Width - left - pad);
+            int buttonPad = Math.Clamp((header.ClientSize.Width - buttons.GetPreferredSize(Size.Empty).Width) / 2, Px(6), pad);
+            int limit = Math.Max(Px(150), header.ClientSize.Width - 2 * buttonPad);
+            var actions = buttons.GetPreferredSize(new Size(limit, 0));
+            actions.Width = Math.Min(actions.Width, limit);
+            int needed = Math.Max(TextRenderer.MeasureText(headline.Text, headline.Font).Width,
+                TextRenderer.MeasureText(subheadline.Text, subheadline.Font).Width);
+            bool stacked = available < needed + gap + actions.Width;
+            int width = Math.Max(Px(120), available - (stacked ? 0 : actions.Width + gap));
+            headline.MaximumSize = subheadline.MaximumSize = new Size(width, 0);
+            int titleHeight = headline.PreferredHeight + Px(3) + subheadline.PreferredHeight;
+            int row = Math.Max(Px(48), titleHeight);
+            icon.SetBounds(pad, gap + (row - Px(48)) / 2, Px(48), Px(48));
+            headline.Location = new Point(left, gap + (row - titleHeight) / 2);
+            subheadline.Location = new Point(left, headline.Top + headline.PreferredHeight + Px(3));
+            buttons.Bounds = new Rectangle(stacked ? buttonPad : header.Width - pad - actions.Width,
+                stacked ? row + gap * 2 : gap + (row - actions.Height) / 2, actions.Width, actions.Height);
+            header.Height = row + gap * 2 + (stacked ? gap + actions.Height : 0);
+        }
+        header.SizeChanged += (_, _) => Fit();
+        headline.TextChanged += (_, _) => Fit();
+        subheadline.TextChanged += (_, _) => Fit();
+        closeAllButton.VisibleChanged += (_, _) => Fit();
+        Shown += (_, _) => Fit();
+        DpiChanged += (_, _) => BeginInvoke(() => { Fit(); ResizeList(); });
         header.Paint += (_, e) => { using var pen = new Pen(Theme.Border); e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1); };
         return header;
     }
@@ -147,10 +172,34 @@ sealed class MainForm : Form
         foreach (var status in model.Statuses) Add(AccountCard(status));
         Add(new Label
         {
-            Text = "Every account runs in its own ChatGPT window, with its own sign-in, chats and settings, all at the same time. Nothing is swapped or signed out, and the main ChatGPT is never quit or changed. ChatGPT's browser extension stays with the main ChatGPT.",
+            Text = "Every account runs in its own ChatGPT window with its own sign-in and settings. The main ChatGPT stays open and keeps the browser extension. You can share local chats in Settings.",
             ForeColor = Theme.Secondary, Font = Theme.Small, AutoSize = true, MaximumSize = new Size(width, 0), Margin = new Padding(0, 4, 0, 0),
         });
         list.ResumeLayout();
+        ResizeList();
+        if (Visible && fitOnOpen && startingHeight > 0) FitOpeningHeight();
+    }
+
+    // Measure after wrapping names, labels and button rows at the current monitor's DPI.
+    // A later folder-size result can wrap a card onto another line. Respect manual resizing.
+    void FitOpeningHeight()
+    {
+        if (!fitOnOpen || WindowState != FormWindowState.Normal || startingHeight == 0) return;
+        int count = model.Snapshot?.Accounts.Count ?? -1;
+        if (lastFitCount == count && lastSizeCount == model.Sizes.Count) return;
+        lastFitCount = count;
+        lastSizeCount = model.Sizes.Count;
+        ResizeList();
+        list.PerformLayout();
+        var screen = Screen.FromControl(this);
+        var work = screen.WorkingArea;
+        int limit = Math.Min(work.Height, screen.Bounds.Height * 4 / 5);
+        if (MinimumSize.Height > limit) MinimumSize = new Size(MinimumSize.Width, limit);
+        int content = list.Padding.Vertical + list.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical);
+        int height = Math.Min(limit, Math.Max(startingHeight, Height - list.Height + content));
+        if (height == Height) return;
+        int top = Math.Clamp(Top + (Height - height) / 2, work.Top, work.Bottom - height);
+        SetBounds(Left, top, Width, height, BoundsSpecified.Y | BoundsSpecified.Height);
     }
 
     Card MainCard(MainState main)
@@ -158,13 +207,13 @@ sealed class MainForm : Form
         var details = new List<string>();
         if (main.SignIn is { } signIn)
         {
-            details.Add(signIn.Label);
+            if (signIn.Label != main.DisplayName) details.Add(signIn.Label);
             if (signIn.PlanName is string plan) details.Add(plan);
         }
         else details.Add("Signed out");
-        details.Add("your usual ChatGPT, left as it is");
+        details.Add("Your main ChatGPT account");
         var badges = new List<(string, Color)> { ("Main", Theme.Accent), (main.Running ? "● Open" : "Not open", main.Running ? Theme.Green : Theme.Gray) };
-        var card = new Card(main.DisplayName, "Main ChatGPT", badges, string.Join(" · ", details), Theme.Accent, dim: false);
+        var card = new Card(main.DisplayName, main.DisplayName, badges, string.Join(" · ", details), Theme.Accent, dim: false);
         card.AddButton(main.Running ? "Show" : "Open", model.OpenMain, enabled: model.Busy == null && main.Installed);
         return card;
     }
@@ -213,12 +262,17 @@ sealed class MainForm : Form
         return card;
     }
 
-    int ListWidth() => Math.Max(400, list.ClientSize.Width - list.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth);
+    int ListWidth() => Math.Max(300, list.Width - list.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 2);
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
         if (list == null) return;
+        ResizeList();
+    }
+
+    void ResizeList()
+    {
         int width = ListWidth();
         foreach (Control c in list.Controls)
         {
@@ -231,8 +285,16 @@ sealed class MainForm : Form
 
     public void ShowWindow()
     {
+        bool reopening = !Visible;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        if (reopening)
+        {
+            fitOnOpen = true;
+            lastSizeCount = -1;
+            FitOpeningHeight();
+            list.AutoScrollPosition = Point.Empty;
+        }
         Activate();
         model.Refresh();
     }
@@ -400,7 +462,10 @@ sealed class Card : Panel
     readonly string avatarName;
     readonly Color? highlight;
     readonly bool dim;
-    readonly FlowLayoutPanel actions = new() { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Color.Transparent, Padding = new Padding(0, 9, 0, 0) };
+    readonly FlowLayoutPanel actions = new() { WrapContents = false, BackColor = Color.Transparent };
+    readonly FlowLayoutPanel status = new() { WrapContents = false, BackColor = Color.Transparent };
+    readonly Label nameLabel = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Name, ForeColor = Theme.Text, BackColor = Color.Transparent };
+    readonly Label description = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Body, ForeColor = Theme.Secondary, BackColor = Color.Transparent };
 
     public Card(string avatarName, string title, List<(string Text, Color Color)> badges, string details, Color? highlight, bool dim)
     {
@@ -408,21 +473,43 @@ sealed class Card : Panel
         this.highlight = highlight;
         this.dim = dim;
         DoubleBuffered = true;
-        Height = 78;
-        Padding = new Padding(70, 12, 12, 12);
+        nameLabel.Text = title;
+        description.Text = details;
+        foreach (var (badge, color) in badges) status.Controls.Add(new Pill(badge, color) { Margin = new Padding(0, 0, 6, 0) });
+        Controls.AddRange(new Control[] { nameLabel, description, status, actions });
+        SizeChanged += (_, _) => Fit();
+        VisibleChanged += (_, _) => Fit();
+        actions.ControlAdded += (_, _) => Fit();
+        DpiChangedAfterParent += (_, _) => Fit();
+    }
 
-        var text = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Color.Transparent };
-        var top = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2), BackColor = Color.Transparent };
-        top.Controls.Add(new Label { Text = title, AutoSize = true, Font = Theme.Name, ForeColor = Theme.Text, Margin = new Padding(0, 0, 6, 0) });
-        foreach (var (badge, color) in badges) top.Controls.Add(new Pill(badge, color) { Margin = new Padding(0, 3, 6, 0) });
-        text.Controls.Add(top, 0, 0);
-        text.Controls.Add(new Label
+    bool fitting;
+    void Fit()
+    {
+        if (fitting || Width < 200) return;
+        fitting = true;
+        try
         {
-            Text = details, AutoSize = false, Dock = DockStyle.Fill, ForeColor = Theme.Secondary,
-            AutoEllipsis = true, Margin = new Padding(0, 2, 8, 0),
-        }, 0, 1);
-        Controls.Add(text);
-        Controls.Add(actions);
+            int Px(int units) => LogicalToDeviceUnits(units);
+            int left = Px(72), pad = Px(14), gap = Px(6);
+            Size buttons = actions.GetPreferredSize(Size.Empty), badges = status.GetPreferredSize(Size.Empty);
+            int available = Math.Max(Px(120), Width - left - pad);
+            bool stacked = available - buttons.Width < Px(240);
+            int width = stacked ? available : available - buttons.Width - gap;
+            nameLabel.MaximumSize = description.MaximumSize = new Size(Math.Max(100, width), 0);
+            bool nextLine = TextRenderer.MeasureText(nameLabel.Text, nameLabel.Font).Width + gap + badges.Width > width;
+            nameLabel.Location = new Point(left, pad);
+            status.Size = badges;
+            status.Location = nextLine ? new Point(left, pad + nameLabel.PreferredHeight + gap)
+                : new Point(left + nameLabel.PreferredWidth + gap, pad + Math.Max(0, (nameLabel.PreferredHeight - badges.Height) / 2));
+            description.Location = new Point(left, Math.Max(status.Bottom, pad + nameLabel.PreferredHeight) + gap);
+            int bottom = description.Top + (description.Text.Length == 0 ? 0 : description.PreferredHeight);
+            int height = Math.Max(Px(78), bottom + pad);
+            actions.Size = buttons;
+            actions.Location = new Point(Width - pad - buttons.Width, stacked ? bottom + gap : (height - buttons.Height) / 2);
+            Height = stacked ? actions.Bottom + pad : height;
+        }
+        finally { fitting = false; }
     }
 
     public void AddButton(string title, Action action, bool prominent = false, bool enabled = true)
@@ -461,7 +548,8 @@ sealed class Card : Panel
             .Where(w => !string.IsNullOrEmpty(w)).Select(w => char.ToUpperInvariant(w![0])));
         int index = avatarName.ToLowerInvariant().Aggregate(5381, (acc, c) => (acc * 33 + c) % 1_000_003) % AvatarColors.Length;
         var color = dim ? Theme.Tint(AvatarColors[index], 0.55) : AvatarColors[index];
-        var circle = new Rectangle(16, (Height - 42) / 2, 42, 42);
+        int diameter = LogicalToDeviceUnits(42);
+        var circle = new Rectangle(LogicalToDeviceUnits(16), (Height - diameter) / 2, diameter, diameter);
         using (var brush = new LinearGradientBrush(circle, ControlPaint.Light(color, 0.2f), color, 90f))
             g.FillEllipse(brush, circle);
         using var font = new Font("Segoe UI Semibold", 11.5f);

@@ -24,6 +24,10 @@ static class Program
         var layout = Layout.System();
         var manager = new AccountManager(layout);
         var settings = AppSettings.Load(layout.SettingsFile);
+        manager.ShareChats = settings.ShareCodexChats;
+        manager.SyncChats = settings.SyncCodexChats;
+        manager.SyncArchives = settings.SyncArchives;
+        manager.SyncDeletions = settings.SyncDeletions;
         var model = new AppModel(manager, settings);
 
         // --render-screenshot <file.png>: draws the main window as it is now and quits (for the README).
@@ -41,6 +45,10 @@ static class Program
             bitmap.Save(args[shot + 1], System.Drawing.Imaging.ImageFormat.Png);
             return;
         }
+
+        // Finishes sharing (or unsharing) chats that was cut short, and shares projects among the closed windows.
+        model.Reconcile();
+        model.RefreshNow(includeSizes: false);
 
         bool background = args.Contains("--background");
         var form = new MainForm(model, startHidden: background);
