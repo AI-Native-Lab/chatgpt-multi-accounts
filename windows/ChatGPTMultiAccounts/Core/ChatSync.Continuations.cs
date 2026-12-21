@@ -1,0 +1,184 @@
+using System.Text;
+using System.Text.Json;
+using static ChatGPTMultiAccounts.Core.SharedChats;
+
+namespace ChatGPTMultiAccounts.Core;
+
+public static partial class ChatSync
+{
+    // Codex can resume a paginated conversation in a new rollout after a failed turn.
+    // The new file is a continuation, not a standalone history or a conflicting branch.
+    sealed record SegmentBase(long Offset, long Ordinal, long HeaderLength);
+
+    static SegmentBase? ReadSegment(string path, string id)
+    {
+        using var stream = OpenContent(path);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), false);
+        if (reader.ReadLine() is not string line || !line.Contains("\"history_base\"", StringComparison.Ordinal)) return null;
+        using var doc = JsonDocument.Parse(line);
+        var meta = doc.RootElement.GetProperty("payload");
+        if (doc.RootElement.GetProperty("type").GetString() != "session_meta" || meta.GetProperty("id").GetString() != id
+            || !meta.TryGetProperty("history_base", out var parent) || parent.ValueKind == JsonValueKind.Null
+            || parent.GetProperty("thread_id").GetString() != id) return null;
+        return new(parent.GetProperty("end_byte_offset").GetInt64(), parent.GetProperty("end_ordinal_exclusive").GetInt64(),
+            Encoding.UTF8.GetByteCount(line) + 1L);
+    }
+
+    static string SessionKey(string file) => Path.GetFileName(file).Split(".jsonl", StringSplitOptions.None)[0] is { Length: >= 36 } stem
+        ? stem[^36..] : "";
+
+    // A continuation keeps its own physical session ID. Never flatten the files:
+    // native pagination reads both indexes and applies the exact cutoff in the header.
+    static void ResolveContinuations(List<Data> data, Report report)
+    {
+        foreach (var group in data.SelectMany(d => d.Chats.Values.Where(c => c.TopLevel && !c.Archived && !c.HasParent &&
+            c.File != null && InSessions(d.Window.Home, c.File)).Select(c => (Owner: d, Chat: c))).GroupBy(x => x.Chat.Id))
+        {
+            string id = group.Key;
+            if (!Guid.TryParseExact(id, "D", out _)) continue;
+            var segments = group.Where(x => Path.GetFileName(x.Chat.File!).Contains(id + "_", StringComparison.Ordinal)).ToList();
+            if (segments.Count == 0) continue;
+            foreach (var item in segments) item.Chat.Segment = true;
+            try
+            {
+                var latest = segments.OrderByDescending(x => Size(x.Chat.File!)).First();
+                string path = latest.Chat.File!;
+                string key = SessionKey(path);
+                if (!Guid.TryParseExact(key, "D", out _) || segments.Any(x => SessionKey(x.Chat.File!) != key)
+                    || ReadSegment(path, id) is not { Offset: > 0, Ordinal: > 0 } link)
+                {
+                    report.Deferred++;
+                    continue;
+                }
+                var originals = new List<(Data Owner, string File)>();
+                foreach (var (owner, chat) in group)
+                {
+                    string sessions = Path.Combine(owner.Window.Home, "sessions");
+                    if (Junction.IsLink(sessions)) continue;
+                    var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                    foreach (string file in Directory.EnumerateFiles(sessions, "rollout-*-" + id + ".jsonl", opts))
+                        if (InSessions(owner.Window.Home, file) && !File.Exists(OtherForm(file))
+                            && !owner.Chats.Values.Any(c => c.Id != id && c.File == file)) originals.Add((owner, file));
+                }
+                if (originals.Count == 0) { report.Deferred++; continue; }
+                var origin = originals.OrderByDescending(x => Size(x.File)).First();
+                bool switching = group.Count() != segments.Count || segments.Count < data.Count ||
+                    group.Any(x => !originals.Any(o => o.Owner == x.Owner));
+                if (switching)
+                {
+                    using var prior = new FileStream(origin.File, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    input.Position = link.HeaderLength - 1;
+                    if (!IsPlainChat(path) || prior.Length < link.Offset || !CheckAncestor(prior, id, link) ||
+                        input.ReadByte() != '\n' || !CompleteContinuation(input) || originals.Any(o => o != origin &&
+                        CompareContent(origin.File, o.File).Result is not (Comparison.Same or Comparison.SourceHasMore)))
+                    {
+                        report.Deferred++;
+                        continue;
+                    }
+                }
+                foreach (var (owner, chat) in segments)
+                {
+                    if (ReadSegment(chat.File!, id) != link) continue;
+                    chat.Segment = false;
+                    chat.ParentFile = origin.File;
+                    chat.ParentRelative = Path.GetRelativePath(origin.Owner.Window.Home, origin.File);
+                }
+                foreach (var (owner, chat) in group)
+                {
+                    var existing = originals.FirstOrDefault(o => o.Owner == owner);
+                    if (existing.File != null) owner.Parents[id] = existing.File;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+                or KeyNotFoundException or FormatException or ArgumentException)
+            {
+                report.Deferred++;
+                report.Notes.Add($"Couldn't verify a local continuation: {e.Message}");
+            }
+        }
+    }
+
+    static bool EnsureParent(Data target, Chat chat, List<Action> undo)
+    {
+        if (target.Parents.ContainsKey(chat.Id)) return true;
+        string file = Path.Combine(target.Window.Home, chat.ParentRelative!);
+        if (!InSessions(target.Window.Home, file) || Existing(file) != null) return false;
+        CopyChat(chat.ParentFile!, file);
+        target.Parents[chat.Id] = file;
+        undo.Add(() => { target.Parents.Remove(chat.Id); File.Delete(file); });
+        return true;
+    }
+
+    static bool CheckAncestor(FileStream stream, string id, SegmentBase link)
+    {
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), false, 65536, true);
+        long offset = 0, ordinal = 0;
+        bool boundary = false, inFailedTurn = false;
+        while (reader.ReadLine() is string line)
+        {
+            if (ordinal == 0)
+            {
+                using var first = JsonDocument.Parse(line);
+                var meta = first.RootElement.GetProperty("payload");
+                if (first.RootElement.GetProperty("type").GetString() != "session_meta" ||
+                    meta.GetProperty("id").GetString() != id ||
+                    (meta.TryGetProperty("history_base", out var parent) && parent.ValueKind != JsonValueKind.Null)) return false;
+            }
+            if (offset >= link.Offset)
+            {
+                if (!boundary) return false;
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.GetProperty("type").GetString() == "event_msg")
+                {
+                    var p = root.GetProperty("payload");
+                    switch (p.GetProperty("type").GetString())
+                    {
+                        case "task_started" when !inFailedTurn: inFailedTurn = true; break;
+                        case "task_complete" when inFailedTurn:
+                            if (!p.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null) return false;
+                            inFailedTurn = false;
+                            break;
+                        case "thread_settings_applied" when p.GetProperty("thread_id").GetString() == id: break;
+                        case "item_completed" or "token_count" when inFailedTurn: break;
+                        default: return false;
+                    }
+                }
+                else if (!inFailedTurn) return false;
+            }
+            offset += Encoding.UTF8.GetByteCount(line) + 1L;
+            ordinal++;
+            if (offset == link.Offset && ordinal == link.Ordinal) boundary = true;
+        }
+        return boundary && !inFailedTurn && offset == stream.Length;
+    }
+
+    static bool CompleteContinuation(FileStream input)
+    {
+        long offset = input.Position;
+        using var reader = new StreamReader(input, new UTF8Encoding(false, true), false, 65536, true);
+        bool inTurn = false, complete = false;
+        while (reader.ReadLine() is string line)
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            offset += Encoding.UTF8.GetByteCount(line) + 1L;
+            string? type = root.GetProperty("type").GetString();
+            if (type == "session_meta") return false;
+            if (type == "event_msg")
+            {
+                switch (root.GetProperty("payload").GetProperty("type").GetString())
+                {
+                    case "task_started" when !inTurn: inTurn = true; break;
+                    case "task_complete" or "turn_aborted" when inTurn: inTurn = false; complete = true; break;
+                    case "thread_settings_applied" or "thread_name_updated" or "token_count" or "item_completed": break;
+                    case "task_started" or "task_complete" or "turn_aborted" or "thread_rolled_back": return false;
+                    default: if (!inTurn) return false; break;
+                }
+            }
+            else if (!inTurn) return false;
+        }
+        return complete && !inTurn && offset == input.Length;
+    }
+}

@@ -23,6 +23,9 @@ public static partial class ChatSync
         public Dictionary<string, string> Deleted { get; set; } = new();
         public HashSet<string> Hidden { get; set; } = new();
         public bool TrackingDeletes { get; set; }
+        public List<string> Order { get; set; } = new();
+        public Dictionary<string, List<string>> SidebarOrders { get; set; } = new();
+        public Dictionary<string, Dictionary<string, string>> SidebarValues { get; set; } = new();
         public Dictionary<string, long> MissingSince { get; set; } = new();
         public Dictionary<string, long> MissingFileSince { get; set; } = new();
     }
@@ -34,6 +37,8 @@ public static partial class ChatSync
         public Dictionary<string, ArchiveState> Archives { get; set; } = new();
         public Dictionary<string, bool> Pins { get; set; } = new();
         public Dictionary<string, string> Placements { get; set; } = new();
+        public List<string> ProjectOrder { get; set; } = new();
+        public Dictionary<string, string> SidebarValues { get; set; } = new();
         public HashSet<string> Deleted { get; set; } = new();
         public bool HasUndo => Profiles.Values.Any(p => p.Archives.Count + p.Deleted.Count > 0);
     }
@@ -65,8 +70,9 @@ public static partial class ChatSync
         public ArchiveState Archive => new(Chat.Archived, Chat.ArchivedAt);
     }
 
-    sealed partial class Changes
+    sealed partial class Changes : IDisposable
     {
+        public void Dispose() => CloseCatalogs();
         readonly Layout layout;
         readonly Options options;
         readonly Report report;
@@ -124,6 +130,7 @@ public static partial class ChatSync
 
         public void Observe(List<Data> data, Dictionary<string, string> replaced, MessageCache messages)
         {
+            if (options.Sharing) ObserveHistory(data);
             if (!options.Deletions)
             {
                 history.Deleted.Clear();
@@ -140,7 +147,9 @@ public static partial class ChatSync
             {
                 history.Pins.Clear();
                 history.Placements.Clear();
+                history.ProjectOrder.Clear();
             }
+            else ObserveOrder(data);
             if (!options.Sharing) history.Names.Clear();
             var observations = new List<Observation>();
             foreach (var d in data)
@@ -223,6 +232,10 @@ public static partial class ChatSync
                     }
                     if (Full)
                     {
+                        var active = copies.Select(x => x.Chat).Where(c => !c.Archived && c.File != null && !c.Segment).ToList();
+                        if (active.Count > 1)
+                            activity[group.Key] = (active.Max(c => c.Updated), active.Max(c => c.Recent),
+                                active.MaxBy(c => c.Updated)!, active.MaxBy(c => c.Recent)!);
                         ChoosePlacement(group.Key, copies);
                         var changed = copies.FirstOrDefault(o => o.Previous != null && o.Previous.Pinned != o.Chat.Pinned);
                         if (changed != null || !history.Pins.ContainsKey(group.Key))
@@ -349,8 +362,8 @@ public static partial class ChatSync
                 bool repairPreview = !c.Archived && !c.HasParent && !c.Native && imports.ContainsKey(c.Id)
                     && current.ThreadColumns.Contains("preview") && string.IsNullOrEmpty(c.Preview)
                     && !string.IsNullOrWhiteSpace(c.Title) && InSessions(w.Home, c.File);
-                if (!(changeName || changePin || changePlace || repairPreview) || !writers.Take(c.Id)) continue;
-                var fields = new List<string>();
+                var fields = ActivityFields(current, c);
+                if (!(fields.Count > 0 || changeName || changePin || changePlace || repairPreview) || !writers.Take(c.Id)) continue;
                 if (repairPreview) fields.Add("preview = COALESCE(NULLIF(preview, ''), title)");
                 if (changeName)
                 {
@@ -388,6 +401,8 @@ public static partial class ChatSync
             var after = backedUp ? updated : current;
             if (after == null) return;
             if (stillClosed?.Invoke(w) == false) return;
+            if (Full) Attempt("align local projects", () => AlignProjects(original, after, stillClosed));
+            if (options.Sharing) Attempt("update the turn index", () => SyncHistory(original, after, writers, stillClosed));
             var index = observedIndex;
             if (options.Sharing) Attempt("update the chat name index", () => WriteNames(after, index, writers, postponed));
             var last = after.Chats.Values.Where(c => c.TopLevel).ToDictionary(c => c.Id, c =>
@@ -402,7 +417,7 @@ public static partial class ChatSync
             if (options.Archives) p.Hidden.UnionWith(after.Chats.Values.Where(c => c.TopLevel && c.Archived).Select(c => c.Id));
             Save();
             Attempt("update the local sidebar", () => SyncSidebar(layout, after, aliases, report, stillClosed, p.Hidden,
-                names.Where(kv => explicitNames.Contains(kv.Key)).ToDictionary(), original.Received, writers));
+                names.Where(kv => explicitNames.Contains(kv.Key)).ToDictionary(), original.Received, writers, Full));
             if (backedUp) report.Notes.Add($"Updated local chat settings in {w.Label}.");
         }
 

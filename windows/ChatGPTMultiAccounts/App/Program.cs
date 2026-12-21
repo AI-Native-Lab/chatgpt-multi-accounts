@@ -12,9 +12,11 @@ static class Program
         // One copy at a time: a second start brings the first one's window forward.
         using var mutex = new Mutex(true, InstanceName, out bool first);
         using var show = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName + ".Show");
+        using var alert = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName + ".TestAlert");
         if (!first)
         {
-            show.Set();
+            if (args.Contains("--test-account-alert")) alert.Set();
+            else show.Set();
             return;
         }
 
@@ -58,8 +60,8 @@ static class Program
         {
             while (true)
             {
-                show.WaitOne();
-                try { form.BeginInvoke(form.ShowWindow); } catch { return; }
+                int action = WaitHandle.WaitAny([show, alert]);
+                try { form.BeginInvoke((Action)(action == 1 ? form.TestAccountAlert : form.ShowWindow)); } catch { return; }
             }
         }) { IsBackground = true };
         listener.Start();

@@ -37,7 +37,7 @@ public static partial class ChatSync
         /// <summary>Chats given to a window, lines added to a chat a window had, projects given.</summary>
         public int Copied, Updated, Projects, Removed, SidebarAdded, SidebarUpdated, SidebarRemoved;
         public int Renamed, ArchiveChanges, Deleted, Restored, Pins, Moved, Pending;
-        public int Deferred;
+        public int Deferred, Histories, Layouts;
         internal int CacheHits;
         /// <summary>Chats left as they were because two windows' copies went different ways (first seen this time).</summary>
         public int Conflicts => conflicted.Count;
@@ -75,8 +75,9 @@ public static partial class ChatSync
             var destinations = data.Where(d => (d.Window.Closed || d.Window.Live) && (targets == null || targets.Contains(d.Window.Id)))
                 .OrderByDescending(d => d.Window.Id == options.FirstDestination).ToList();
             var imports = options.Sharing ? Imports(data) : new Dictionary<string, string>();
-            var changes = new Changes(layout, options, report, imports);
+            using var changes = new Changes(layout, options, report, imports);
             if (!options.Sharing && !changes.HasUndo && !File.Exists(Journal(layout))) return report;
+            if (options.Sharing) ResolveContinuations(data, report);
             progress?.Invoke("Checking for duplicate chats…");
             using var messages = new MessageCache(layout, report);
             var replaced = options.Sharing ? Duplicates(data, messages, imports) : new Dictionary<string, string>();
@@ -127,6 +128,11 @@ public static partial class ChatSync
         public bool TopLevel { get; init; }
         public string? ProjectId { get; init; }
         public long Updated { get; init; }
+        public long Recent { get; init; }
+        public bool Segment { get; set; }
+        public bool Paginated { get; init; }
+        public string? ParentFile { get; set; }
+        public string? ParentRelative { get; set; }
         public long Created { get; init; }
         public string? FirstMessage { get; init; }
         public string? Preview { get; init; }
@@ -154,6 +160,7 @@ public static partial class ChatSync
         public Dictionary<string, Chat> Chats { get; } = new();
         /// <summary>Each project's id and its key: its folders.</summary>
         public Dictionary<string, string> ProjectKeys { get; } = new();
+        public Dictionary<string, string> Parents { get; } = new();
         /// <summary>Every project's id, with folders or not.</summary>
         public HashSet<string> ProjectIds { get; } = new();
         public Dictionary<string, Section> Sections { get; } = new();
@@ -195,7 +202,7 @@ public static partial class ChatSync
                 + $"{Time("updated_at")}, {Time("created_at")}, {Column("first_user_message")}, {Column("cwd")}, "
                 + $"{Column("attached_thread_parent_id")}, {Column("forked_from_id")}, {Column("parent_thread_id")}, {Column("thread_source")}, "
                 + $"{Column("name")}, {Column("title")}, {Column("archived_at")}, {Column("is_pinned")}, "
-                + $"{Column("thread_section_id")}, {Column("section_position")}, {Column("section_entered_at_ms")}, {Column("preview")} FROM threads"))
+                + $"{Column("thread_section_id")}, {Column("section_position")}, {Column("section_entered_at_ms")}, {Column("preview")}, {Time("recency_at")}, {Column("history_mode")} FROM threads"))
             {
                 if (row[0] is not string id || row[1] is not string listed) continue;
                 if (listed.StartsWith(LongPrefix, StringComparison.Ordinal)) prefixed++; else plain++;
@@ -206,10 +213,11 @@ public static partial class ChatSync
                 {
                     Id = id, Listed = listed, File = file,
                     Archived = row[2] is long a && a != 0,
+                    Paginated = row[22] is "paginated",
                     // ChatGPT's own threads (reviews, sub-agents) name their source as JSON.
                     TopLevel = row[3] is not string source || !source.TrimStart().StartsWith('{'),
                     ProjectId = row[4]?.ToString(),
-                    Updated = Convert.ToInt64(row[5]), Created = Convert.ToInt64(row[6]),
+                    Updated = Convert.ToInt64(row[5]), Created = Convert.ToInt64(row[6]), Recent = Convert.ToInt64(row[21]),
                     FirstMessage = row[7] as string, Cwd = row[8] as string,
                     HasParent = row.Skip(9).Take(3).Any(p => p is string { Length: > 0 }),
                     Native = row[12] is string { Length: > 0 },
@@ -303,12 +311,13 @@ public static partial class ChatSync
         foreach (var source in sources)
             foreach (var chat in source.Chats.Values)
             {
-                if (!chat.TopLevel || chat.File == null || replaced.ContainsKey(chat.Id) || changes.Skip(chat)
+                if (!chat.TopLevel || chat.File == null || chat.Segment || replaced.ContainsKey(chat.Id) || changes.Skip(chat)
                     || changes.SkipDestination(target.Window, chat.Id)) continue;
                 // As it is now: giving a window chats earlier in this run may have changed its compressed copy.
                 if (Existing(chat.File) is not string file) continue;
-                if (!best.TryGetValue(chat.Id, out var current) || chat.Updated > current.Chat.Updated
-                    || (chat.Updated == current.Chat.Updated && Size(file) > Size(current.File)))
+                if (!best.TryGetValue(chat.Id, out var current) ||
+                    (chat.ParentFile != null, chat.Recent, chat.Updated, Size(file)).CompareTo(
+                        (current.Chat.ParentFile != null, current.Chat.Recent, current.Chat.Updated, Size(current.File))) > 0)
                     best[chat.Id] = (source, chat, file);
             }
 
@@ -349,7 +358,7 @@ public static partial class ChatSync
                         continue;
                     }
                     sql.Add(InsertFrom("projects", target.ProjectColumns, source.ProjectColumns, $"id = {Sqlite.Quote(sourceId)}",
-                        c => c == "id" ? Sqlite.Quote(id) : null));
+                        c => c switch { "id" => Sqlite.Quote(id), "metadata" => "'{}'", _ => null }));
                     sql.Add(InsertFrom("project_roots", target.RootColumns, source.RootColumns, $"project_id = {Sqlite.Quote(sourceId)}",
                         c => c == "project_id" ? Sqlite.Quote(id) : null));
                     newProjects.Add((key, id));
@@ -364,14 +373,22 @@ public static partial class ChatSync
                 try
                 {
                     target.Chats.TryGetValue(chat.Id, out var own);
-                    if (own != null && (!own.TopLevel || changes.Skip(own))) continue;
-                    if (own?.File != null)
+                    if (own != null && (!own.TopLevel || own.Segment || changes.Skip(own))) continue;
+                    if (own?.ParentFile != null && chat.ParentFile == null) continue;
+                    if (chat.ParentFile != null && !target.Parents.ContainsKey(chat.Id))
+                    {
+                        if (!writers.Take(chat.Id) || !EnsureParent(target, chat, undo)) continue;
+                    }
+                    bool reconnect = chat.ParentFile != null && own?.File != null && own.ParentFile == null;
+                    if (reconnect && (own!.File != target.Parents.GetValueOrDefault(chat.Id)
+                        || CompareContent(chat.ParentFile!, own.File!).Result is not (Comparison.Same or Comparison.SourceHasMore))) continue;
+                    if (own?.File != null && !reconnect)
                     {
                         // A chat it has: the lines another window added since.
                         // A copy made while the source was writing can lack the final line even at the same timestamp.
-                        bool older = chat.Updated < own.Updated;
-                        bool checkSettings = older;
-                        if (chat.Updated == own.Updated && IsPlainChat(sourceFile) == IsPlainChat(own.File))
+                        bool older = chat.Updated < own.Updated && chat.Recent <= own.Recent;
+                        bool checkSettings = older && (!chat.Paginated || !IsPlainChat(sourceFile) || Size(sourceFile) <= Size(own.File));
+                        if (chat.Updated == own.Updated && chat.Recent <= own.Recent && IsPlainChat(sourceFile) == IsPlainChat(own.File))
                         {
                             long a = new FileInfo(sourceFile).Length, b = new FileInfo(own.File).Length;
                             if (a == b) continue;
@@ -379,9 +396,22 @@ public static partial class ChatSync
                         }
                         if (!ValidRollout(source.Window, sourceFile) || !ValidRollout(target.Window, own.File)) continue;
                         if (checkSettings && (!IsPlainChat(sourceFile) || !EndsInResumeSettings(own.File))) continue;
-                        if ((target.Window.Live || source.Window.Live) && !Live.Ready(source.Window, chat, sourceFile)) { report.Deferred++; continue; }
+                        long? checkpoint = null;
+                        if ((target.Window.Live || source.Window.Live || chat.Paginated) && !Live.Ready(source.Window, chat, sourceFile))
+                        {
+                            report.Deferred++;
+                            if (older || !writers.Take(chat.Id, retry: false) ||
+                                (checkpoint = changes.Checkpoint(source, chat, sourceFile, target, own)) == null) continue;
+                        }
                         var compared = CompareContent(sourceFile, own.File);
-                        if (older && compared.Result != Comparison.Different) continue;
+                        if (checkpoint is long limit)
+                        {
+                            if (compared.Result != Comparison.SourceHasMore || compared.TargetLength >= limit ||
+                                compared.SourceLength < limit) continue;
+                            compared.SourceLength = limit;
+                        }
+                        if (older && compared.Result != Comparison.Different &&
+                            !(chat.Paginated && compared.Result == Comparison.SourceHasMore)) continue;
                         long? resumeOffset = null;
                         if (compared.Result == Comparison.Different)
                         {
@@ -405,7 +435,7 @@ public static partial class ChatSync
                         if (compared.Result != Comparison.SourceHasMore) continue;
                         if (!writers.Take(chat.Id)) continue;
                         EnsureBackup();
-                        if (BringUpToDate(layout, target, own.File, sourceFile, compared, undo, resumeOffset) is not string file) continue;
+                        if (BringUpToDate(layout, target, own.File, sourceFile, compared, undo, resumeOffset, own.Paginated ? own.Id : null) is not string file) continue;
                         checks.Add(Live.Guard(target, own, chat.Id));
                         if (file != own.File)
                             sql.Add($"UPDATE main.threads SET rollout_path = {Sqlite.Quote(Listed(own.Listed.StartsWith(LongPrefix, StringComparison.Ordinal), file))} WHERE id = {Sqlite.Quote(chat.Id)};");
@@ -417,19 +447,30 @@ public static partial class ChatSync
                     if (removed.Contains(chat.Id) && !wanted.Contains(chat.Id)) continue;
                     if (!ValidRollout(source.Window, sourceFile)) continue;
                     if (own != null && !ValidRollout(target.Window, Strip(own.Listed))) continue;
-                    if ((target.Window.Live || source.Window.Live) && !Live.Ready(source.Window, chat, sourceFile)) { report.Deferred++; continue; }
+                    long? initialLimit = null;
+                    if ((target.Window.Live || source.Window.Live || chat.Paginated) && !Live.Ready(source.Window, chat, sourceFile))
+                    {
+                        report.Deferred++;
+                        if (own != null || !writers.Take(chat.Id, retry: false) ||
+                            (initialLimit = changes.Checkpoint(source, chat, sourceFile, target, null)) == null) continue;
+                    }
                     if (!writers.Take(chat.Id)) continue;
 
                     // A chat it doesn't have: a copy in its own folder, in the same place.
                     string destination = Path.Combine(target.Window.Home, relative);
                     if (!ValidRollout(target.Window, destination)) continue;
                     string? there = Existing(destination);
-                    if (there != null && !ValidRollout(target.Window, there)) continue;
+                    if (there != null && (initialLimit != null || !ValidRollout(target.Window, there))) continue;
                     EnsureBackup();
                     string listedFile;
                     if (there == null)
                     {
-                        sourceBytes += CopyChat(sourceFile, destination);
+                        if (initialLimit is long committed)
+                        {
+                            WriteContent(sourceFile, destination, committed);
+                            sourceBytes += committed;
+                        }
+                        else sourceBytes += CopyChat(sourceFile, destination);
                         string copiedTo = destination;
                         undo.Add(() => System.IO.File.Delete(copiedTo));
                         listedFile = destination;
@@ -577,7 +618,14 @@ public static partial class ChatSync
         var columns = Progress.Where(c => targetColumns.Contains(c) && sourceColumns.Contains(c)).ToList();
         if (keepActivity) columns.RemoveAll(c => c is "updated_at" or "updated_at_ms" or "recency_at" or "recency_at_ms");
         if (columns.Count == 0) return "";
-        return $"UPDATE main.threads SET {string.Join(", ", columns.Select(c => $"{Name(c)} = (SELECT {Name(c)} FROM src.threads WHERE id = {Sqlite.Quote(id)})"))} WHERE id = {Sqlite.Quote(id)};";
+        string Assign(string c)
+        {
+            string value = $"(SELECT {Name(c)} FROM src.threads WHERE id = {Sqlite.Quote(id)})";
+            if (c is "updated_at" or "updated_at_ms")
+                value = $"CASE WHEN {Name(c)} > {value} THEN {Name(c)} ELSE {value} END";
+            return $"{Name(c)} = {value}";
+        }
+        return $"UPDATE main.threads SET {string.Join(", ", columns.Select(Assign))} WHERE id = {Sqlite.Quote(id)};";
     }
 
     static string Name(string column) => "\"" + column.Replace("\"", "\"\"") + "\"";
@@ -606,7 +654,8 @@ public static partial class ChatSync
     /// compressed copy can't be added to, so the whole chat is written next to it, plain, and the compressed one is kept
     /// in &lt;home&gt;\sharing\backups.</summary>
     static string? BringUpToDate(Layout layout, Data target, string own, string other,
-        (Comparison Result, long SourceLength, long TargetLength) compared, List<Action> undo, long? resumeOffset = null)
+        (Comparison Result, long SourceLength, long TargetLength) compared, List<Action> undo, long? resumeOffset = null,
+        string? threadId = null)
     {
         if (compared.Result != Comparison.SourceHasMore) return null;
         long complete = CompleteLength(other, compared.SourceLength);
@@ -615,6 +664,27 @@ public static partial class ChatSync
         if (IsPlainChat(own))
         {
             if (new FileInfo(own).Length != compared.TargetLength) return null;
+            // Paginated indexes store byte offsets into the rollout. A settings-only
+            // divergence verified by TryResumedTurn must keep the source offsets intact.
+            if (threadId != null && resumeOffset != null)
+            {
+                string folder = Path.Combine(layout.SharingFolder, "backups", target.Window.Id, "resumed");
+                Directory.CreateDirectory(folder);
+                string saved = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".jsonl");
+                string staging = own + "." + Guid.NewGuid().ToString("N") + ".new";
+                try
+                {
+                    WriteContent(other, staging, complete);
+                    if (!TryResumedTurn(threadId, other, own, false, out var verified)
+                        || verified.Offset != resumeOffset || verified.SourceSize != complete || verified.TargetSize != compared.TargetLength)
+                        return null;
+                    File.Copy(own, saved);
+                    File.Replace(staging, own, null);
+                    undo.Add(() => File.Copy(saved, own, overwrite: true));
+                    return own;
+                }
+                finally { if (File.Exists(staging)) File.Delete(staging); }
+            }
             // Read whole first, so a failure leaves nothing half-added.
             var tail = new MemoryStream();
             using (var input = OpenContent(other))

@@ -13,7 +13,7 @@ sealed class MainForm : Form
     readonly Button openAllButton = new() { Text = "Open All" };
     readonly Button addButton = new() { Text = "+  Add Account" };
     readonly Button settingsButton = new() { Text = "Settings" };
-    readonly FlowLayoutPanel list = new()
+    readonly BufferedList list = new()
     {
         Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
         Padding = new Padding(20, 16, 20, 20),
@@ -22,7 +22,7 @@ sealed class MainForm : Form
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     readonly System.Windows.Forms.Timer sizeTimer = new() { Interval = 600_000 };
     readonly ToolTip tips = new();
-    string drawn = "";
+    sealed class BufferedList : FlowLayoutPanel { public BufferedList() { DoubleBuffered = true; } }
     bool quitting;
     bool fitOnOpen = true;
     int startingHeight;
@@ -32,6 +32,7 @@ sealed class MainForm : Form
     public MainForm(AppModel model, bool startHidden, bool live = true)
     {
         this.model = model;
+        DoubleBuffered = true;
         Text = "ChatGPT Multi-Accounts";
         Icon = Theme.AppIcon();
         AutoScaleDimensions = new SizeF(96, 96);
@@ -39,7 +40,7 @@ sealed class MainForm : Form
         Font = Theme.Body;
         BackColor = Theme.Window;
         ForeColor = Theme.Text;
-        ClientSize = new Size(960, 660);
+        ClientSize = new Size(Math.Min(1140, Math.Max(580, (Screen.PrimaryScreen?.WorkingArea.Width ?? 1280) - 80)), 660);
         MinimumSize = new Size(580, 420);
         StartPosition = FormStartPosition.CenterScreen;
         Prompt.Owner = this;
@@ -55,7 +56,9 @@ sealed class MainForm : Form
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
 
         model.Changed += Render;
-        timer.Tick += (_, _) => model.Poll();
+        notices = new AccountNotifications(model);
+        timer.Tick += (_, _) => { model.Poll(); notices.Poll(); };
+        FormClosed += (_, _) => { timer.Stop(); sizeTimer.Stop(); notices.Dispose(); model.StopBackground(); };
         sizeTimer.Tick += (_, _) => model.RefreshSizes();
         Load += (_, _) =>
         {
@@ -63,6 +66,7 @@ sealed class MainForm : Form
             if (!live) return;
             model.Refresh();
             model.RefreshSizes();
+            model.StartBackground();
             timer.Start();
             sizeTimer.Start();
             if (startHidden) BeginInvoke(Hide);
@@ -124,7 +128,13 @@ sealed class MainForm : Form
         return header;
     }
 
-    /// <summary>Redraws the list when what it shows has changed.</summary>
+    readonly Dictionary<string, (object Version, Control Panel)> rows = new();
+    readonly Label footer = new() { AutoSize = true, Font = Theme.Small, ForeColor = Theme.Secondary, UseMnemonic = false };
+    const string Help = "Every account has its own sign-in. Disk usage is shared by the workspaces in that profile.";
+    readonly AccountNotifications notices;
+
+    // Keep the existing handles and scroll position when a command reports progress.
+    // Only the affected account is replaced when its identity or actions change.
     void Render()
     {
         bool idle = model.Busy == null;
@@ -134,50 +144,81 @@ sealed class MainForm : Form
         closeAllButton.Enabled = idle;
         openAllButton.Enabled = idle && model.CanOpenAll;
         addButton.Enabled = idle && model.Installed;
-        tray.Text = Truncate(model.Busy ?? model.Headline, 63);
-
-        string signature = string.Join("|", new object?[]
-        {
-            model.Busy, model.Problem, model.Snapshot == null,
-            model.Snapshot?.Main,
-            string.Join(";", model.Statuses.Select(s => $"{s.Id},{s.Account.Name},{s.Pid},{s.SignIn},{s.SameAs},{(model.Sizes.TryGetValue(s.Id, out var z) ? z : -1)}")),
-        });
-        if (signature == drawn) return;
-        drawn = signature;
-
+        string tip = Truncate(model.Busy ?? model.Headline, 63);
+        if (tray.Text != tip) tray.Text = tip;
+        footer.Text = model.Busy ?? (model.Settings.SyncCodexChats ? model.Manager.SyncStatus : null) ?? Help;
+        var keep = new HashSet<string>();
+        var scroll = list.AutoScrollPosition;
+        bool layoutChanged = false;
+        int pos = 0;
         list.SuspendLayout();
-        var old = list.Controls.Cast<Control>().ToList();
-        list.Controls.Clear();
-        foreach (var c in old) c.Dispose();
-        int width = ListWidth();
-
-        void Add(Control c) { c.Width = width; c.Margin = new Padding(0, 0, 0, 10); list.Controls.Add(c); }
-
-        if (model.Problem != null) Add(new Banner(Theme.Orange, model.Problem));
-        foreach (var status in model.Statuses.Where(s => s.IsOpen && !s.IsSignedIn))
-            Add(new Banner(Theme.Blue, "A new ChatGPT window is open at its sign-in screen. Sign in there with your other account; it shows here as soon as it has.",
-                ("Show Window", () => model.Open(status))));
-        foreach (var status in model.Statuses.Where(s => s.SameAs != null))
+        void Add(string id, object version, Func<Control> create, string? details = null)
         {
-            var buttons = status.IsOpen ? new[] { ("Show Window", (Action)(() => model.Open(status))) } : Array.Empty<(string, Action)>();
-            Add(new Banner(Theme.Orange, $"“{status.DisplayName}” is signed in to the same ChatGPT account as {status.SameAs}. To use another account there, log out in its window and sign in with the other one.", buttons));
+            keep.Add(id);
+            if (!rows.TryGetValue(id, out var item) || !Equals(item.Version, version))
+            {
+                var control = create();
+                control.Width = ListWidth();
+                control.Margin = new Padding(0, 0, 0, 10);
+                item.Panel?.Dispose();
+                item = rows[id] = (version, control);
+                list.Controls.Add(control);
+                layoutChanged = true;
+            }
+            if (list.Controls.GetChildIndex(item.Panel) != pos)
+            {
+                list.Controls.SetChildIndex(item.Panel, pos);
+                layoutChanged = true;
+            }
+            if (item.Panel is Card card)
+            {
+                card.SetThemeRing(model.AvatarColor(id.StartsWith("account/") ? id[8..] : id));
+                layoutChanged |= card.UpdateDetails(details!, idle);
+            }
+            else if (item.Panel != footer) item.Panel.Enabled = idle;
+            pos++;
         }
-        if (model.Busy != null) Add(new Banner(Theme.Accent, "⏳  " + model.Busy));
-
-        if (model.Snapshot is { } snapshot)
+        try
         {
-            Add(MainCard(snapshot.Main));
-            if (snapshot.Accounts.Count == 0) Add(new EmptyState(model));
+            if (model.Problem is string issue) Add("error", issue, () => new Banner(Theme.Orange, issue));
+            foreach (var s in model.Statuses)
+            {
+                if (s.IsOpen && !s.IsSignedIn) Add("signin/" + s.Id, s, () => new Banner(Theme.Blue,
+                    "Sign in to the new ChatGPT window. The account will appear here automatically.", ("Show Window", () => model.Open(s))));
+                if (s.SameAs != null) Add("duplicate/" + s.Id, s, () => new Banner(Theme.Orange,
+                    $"“{s.DisplayName}” is signed in to the same ChatGPT account as {s.SameAs}."));
+            }
+            if (model.Snapshot is { } snapshot)
+            {
+                Add("main", snapshot.Main, () => MainCard(snapshot.Main), Details("main", snapshot.Main.SignIn, true, false));
+                if (snapshot.Accounts.Count == 0) Add("empty", model.Installed, () => new EmptyState(model));
+                foreach (var s in snapshot.Accounts)
+                    Add("account/" + s.Id, (s.Id, s.Account.Name, s.Pid, s.SignIn, s.SameAs, s.Number),
+                        () => AccountCard(s), Details(s.Id, s.SignIn, s.Account.Name != null, s.IsOpen));
+            }
+            Add("footer", Help, () => footer);
+            foreach (string key in rows.Keys.Except(keep).ToArray())
+            {
+                rows[key].Panel.Dispose();
+                rows.Remove(key);
+                layoutChanged = true;
+            }
         }
-        foreach (var status in model.Statuses) Add(AccountCard(status));
-        Add(new Label
-        {
-            Text = "Every account runs in its own ChatGPT window with its own sign-in and settings. The main ChatGPT stays open and keeps the browser extension. You can share local chats in Settings.",
-            ForeColor = Theme.Secondary, Font = Theme.Small, AutoSize = true, MaximumSize = new Size(width, 0), Margin = new Padding(0, 4, 0, 0),
-        });
-        list.ResumeLayout();
+        finally { list.ResumeLayout(layoutChanged); }
+        if (!layoutChanged) return;
         ResizeList();
         if (Visible && fitOnOpen && startingHeight > 0) FitOpeningHeight();
+        if (scroll.Y < 0 && list.AutoScrollPosition.Y != scroll.Y) list.AutoScrollPosition = new Point(0, -scroll.Y);
+    }
+
+    string Details(string id, SignIn? login, bool includeLabel, bool open)
+    {
+        string disk = model.Sizes.TryGetValue(id, out long size) ? Files.FormatSize(size) + " on disk" : "";
+        if (login == null) return open ? "Sign in with your other account in its ChatGPT window" : "Signed out";
+        string text = model.PlanText(id, login);
+        if (includeLabel && id != "main") text = login.Label + Environment.NewLine + text;
+        if (disk.Length > 0) text += text.Contains('\n') ? Environment.NewLine + "Profile  •  " + disk : "  •  " + disk;
+        return text;
     }
 
     // Measure after wrapping names, labels and button rows at the current monitor's DPI.
@@ -186,9 +227,10 @@ sealed class MainForm : Form
     {
         if (!fitOnOpen || WindowState != FormWindowState.Normal || startingHeight == 0) return;
         int count = model.Snapshot?.Accounts.Count ?? -1;
-        if (lastFitCount == count && lastSizeCount == model.Sizes.Count) return;
+        int measured = list.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical);
+        if (lastFitCount == count && lastSizeCount == measured) return;
         lastFitCount = count;
-        lastSizeCount = model.Sizes.Count;
+        lastSizeCount = measured;
         ResizeList();
         list.PerformLayout();
         var screen = Screen.FromControl(this);
@@ -204,17 +246,9 @@ sealed class MainForm : Form
 
     Card MainCard(MainState main)
     {
-        var details = new List<string>();
-        if (main.SignIn is { } signIn)
-        {
-            if (signIn.Label != main.DisplayName) details.Add(signIn.Label);
-            if (signIn.PlanName is string plan) details.Add(plan);
-        }
-        else details.Add("Signed out");
-        details.Add("Your main ChatGPT account");
-        var badges = new List<(string, Color)> { ("Main", Theme.Accent), (main.Running ? "● Open" : "Not open", main.Running ? Theme.Green : Theme.Gray) };
-        var card = new Card(main.DisplayName, main.DisplayName, badges, string.Join(" · ", details), Theme.Accent, dim: false);
-        card.AddButton(main.Running ? "Show" : "Open", model.OpenMain, enabled: model.Busy == null && main.Installed);
+        var badges = new List<(string, Color)> { ("Main", Theme.Gray), (main.Running ? "● Open" : "Not open", main.Running ? Theme.Green : Theme.Gray) };
+        var card = new Card(main.DisplayName, main.DisplayName, badges, "", null, dim: false);
+        card.AddButton(main.Running ? "Show" : "Open", model.OpenMain, enabled: main.Installed);
         return card;
     }
 
@@ -232,18 +266,9 @@ sealed class MainForm : Form
         };
         if (status.SameAs != null) badges.Add((status.SameAs == "the main ChatGPT" ? "Same as main" : "Duplicate", Theme.Orange));
 
-        var details = new List<string>();
-        if (status.SignIn is { } signIn)
-        {
-            if (status.Account.Name != null) details.Add(signIn.Label);
-            if (signIn.PlanName is string plan) details.Add(plan);
-        }
-        else details.Add(status.IsOpen ? "Sign in with your other account in its ChatGPT window" : "Open it to sign in");
-        if (model.Sizes.TryGetValue(status.Id, out long size)) details.Add(Files.FormatSize(size));
-
-        var card = new Card(status.DisplayName, status.DisplayName, badges, string.Join(" · ", details),
+        var card = new Card(status.DisplayName, status.DisplayName, badges, "",
             status.IsOpen ? Theme.Green : null, dim: !status.IsOpen);
-        bool idle = model.Busy == null;
+        const bool idle = true;
         if (status.IsOpen)
         {
             card.AddButton("Show", () => model.Open(status), enabled: idle);
@@ -254,6 +279,7 @@ sealed class MainForm : Form
             card.AddButton(status.IsSignedIn ? "Open" : "Open to Sign In", () => model.Open(status), prominent: true, enabled: idle);
         }
         var menu = new ContextMenuStrip();
+        if (status.IsOpen) menu.Items.Add("Test account alert", null, (_, _) => notices.Test(status));
         menu.Items.Add("Rename…", null, (_, _) => model.Rename(status));
         menu.Items.Add(new ToolStripMenuItem("Show Folder in File Explorer", null, (_, _) => model.ShowFolder(status)) { Enabled = Directory.Exists(status.Folder) });
         menu.Items.Add(new ToolStripSeparator());
@@ -297,6 +323,11 @@ sealed class MainForm : Form
         }
         Activate();
         model.Refresh();
+    }
+
+    public void TestAccountAlert()
+    {
+        if (model.Snapshot?.OpenAccounts is [var issuer]) notices.Test(issuer);
     }
 
     void ShowSettings()
@@ -419,7 +450,7 @@ sealed class EmptyState : Panel
             Text = "Add an account and it opens in its own ChatGPT window, next to the main one. Sign in once; after that both stay signed in and run side by side: chat in one while a task runs in the other. Add as many accounts as you like and open them all with one click.",
             AutoSize = true, ForeColor = Theme.Secondary, Margin = new Padding(0, 0, 0, 10),
         };
-        var add = new Button { Text = "Add Account…", Enabled = model.Busy == null && model.Installed };
+        var add = new Button { Text = "Add Account…", Enabled = model.Installed };
         Theme.StyleButton(add, prominent: add.Enabled);
         add.Click += (_, _) => model.Add();
         layout.Controls.Add(title);
@@ -453,19 +484,20 @@ sealed class EmptyState : Panel
 /// <summary>One ChatGPT account: the main one or an extra one.</summary>
 sealed class Card : Panel
 {
-    static readonly Color[] AvatarColors =
-    {
-        Color.FromArgb(16, 140, 115), Color.FromArgb(92, 107, 192), Color.FromArgb(245, 124, 0), Color.FromArgb(216, 27, 96),
-        Color.FromArgb(142, 36, 170), Color.FromArgb(30, 136, 229), Color.FromArgb(0, 150, 136), Color.FromArgb(217, 120, 87),
-    };
-
     readonly string avatarName;
+    Color? themeRing;
+    public void SetThemeRing(Color? ring)
+    {
+        if (themeRing == ring) return;
+        themeRing = ring;
+        Invalidate(new Rectangle(0, 0, LogicalToDeviceUnits(66), Height));
+    }
     readonly Color? highlight;
     readonly bool dim;
     readonly FlowLayoutPanel actions = new() { WrapContents = false, BackColor = Color.Transparent };
     readonly FlowLayoutPanel status = new() { WrapContents = false, BackColor = Color.Transparent };
     readonly Label nameLabel = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Name, ForeColor = Theme.Text, BackColor = Color.Transparent };
-    readonly Label description = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Body, ForeColor = Theme.Secondary, BackColor = Color.Transparent };
+    readonly Label description = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Small, ForeColor = Theme.Secondary, BackColor = Color.Transparent };
 
     public Card(string avatarName, string title, List<(string Text, Color Color)> badges, string details, Color? highlight, bool dim)
     {
@@ -491,25 +523,38 @@ sealed class Card : Panel
         try
         {
             int Px(int units) => LogicalToDeviceUnits(units);
-            int left = Px(72), pad = Px(14), gap = Px(6);
+            int left = Px(68), pad = Px(11), gap = Px(5);
             Size buttons = actions.GetPreferredSize(Size.Empty), badges = status.GetPreferredSize(Size.Empty);
             int available = Math.Max(Px(120), Width - left - pad);
             bool stacked = available - buttons.Width < Px(240);
             int width = stacked ? available : available - buttons.Width - gap;
-            nameLabel.MaximumSize = description.MaximumSize = new Size(Math.Max(100, width), 0);
+            nameLabel.MaximumSize = new Size(Math.Max(100, width), 0);
+            description.MaximumSize = new Size(available, 0);
             bool nextLine = TextRenderer.MeasureText(nameLabel.Text, nameLabel.Font).Width + gap + badges.Width > width;
             nameLabel.Location = new Point(left, pad);
             status.Size = badges;
             status.Location = nextLine ? new Point(left, pad + nameLabel.PreferredHeight + gap)
                 : new Point(left + nameLabel.PreferredWidth + gap, pad + Math.Max(0, (nameLabel.PreferredHeight - badges.Height) / 2));
-            description.Location = new Point(left, Math.Max(status.Bottom, pad + nameLabel.PreferredHeight) + gap);
+            int heading = Math.Max(status.Bottom - pad, nameLabel.PreferredHeight);
+            if (!stacked) heading = Math.Max(heading, buttons.Height);
+            description.Location = new Point(left, pad + heading + gap);
             int bottom = description.Top + (description.Text.Length == 0 ? 0 : description.PreferredHeight);
             int height = Math.Max(Px(78), bottom + pad);
             actions.Size = buttons;
-            actions.Location = new Point(Width - pad - buttons.Width, stacked ? bottom + gap : (height - buttons.Height) / 2);
+            actions.Location = new Point(Width - pad - buttons.Width, stacked ? bottom + gap : pad + (heading - buttons.Height) / 2);
             Height = stacked ? actions.Bottom + pad : height;
         }
         finally { fitting = false; }
+    }
+
+    public bool UpdateDetails(string text, bool idle)
+    {
+        if (actions.Enabled != idle) actions.Enabled = idle;
+        if (description.Text == text) return false;
+        int oldHeight = Height;
+        description.Text = text;
+        Fit();
+        return Height != oldHeight;
     }
 
     public void AddButton(string title, Action action, bool prominent = false, bool enabled = true)
@@ -525,6 +570,7 @@ sealed class Card : Panel
         var more = new Button { Text = "···", Margin = new Padding(6, 0, 0, 0), Enabled = enabled };
         Theme.StyleButton(more);
         more.Click += (_, _) => menu.Show(more, new Point(0, more.Height));
+        more.Disposed += (_, _) => menu.Dispose();
         actions.Controls.Add(more);
     }
 
@@ -540,20 +586,31 @@ sealed class Card : Panel
             g.FillPath(fill, path);
             g.DrawPath(pen, path);
         }
-        // A round badge with the account's initials, in a colour that stays the same for a name. For an email, the
-        // part before the @ ("jamie.ng" → JN).
+        // Only a configured profile theme supplies a color. The email supplies initials only.
         string name = avatarName.Contains('@') ? avatarName[..avatarName.IndexOf('@')] : avatarName;
         var words = name.Split(c => !char.IsLetterOrDigit(c));
         string initials = string.Concat(new[] { words.FirstOrDefault(), words.Length > 1 ? words[^1] : null }
             .Where(w => !string.IsNullOrEmpty(w)).Select(w => char.ToUpperInvariant(w![0])));
-        int index = avatarName.ToLowerInvariant().Aggregate(5381, (acc, c) => (acc * 33 + c) % 1_000_003) % AvatarColors.Length;
-        var color = dim ? Theme.Tint(AvatarColors[index], 0.55) : AvatarColors[index];
+        var color = Theme.Tint(Theme.Text, dim ? 0.06 : 0.10);
         int diameter = LogicalToDeviceUnits(42);
         var circle = new Rectangle(LogicalToDeviceUnits(16), (Height - diameter) / 2, diameter, diameter);
-        using (var brush = new LinearGradientBrush(circle, ControlPaint.Light(color, 0.2f), color, 90f))
+        if (themeRing is Color profile)
+        {
+            // Separate the profile color from the initials with a narrow gap.
+            int gap = LogicalToDeviceUnits(4);
+            var edge = Rectangle.Inflate(circle, gap, gap);
+            using var outer = new Pen(Theme.Tint(Theme.Text, 0.26), LogicalToDeviceUnits(5));
+            using var ring = new Pen(profile, LogicalToDeviceUnits(3));
+            g.DrawEllipse(outer, edge);
+            g.DrawEllipse(ring, edge);
+            color = profile.GetBrightness() > 0.68f ? ControlPaint.Dark(profile, 0.36f) : profile;
+        }
+        using (Brush brush = themeRing.HasValue
+            ? new LinearGradientBrush(circle, ControlPaint.Light(color, 0.2f), color, 90f)
+            : new SolidBrush(color))
             g.FillEllipse(brush, circle);
         using var font = new Font("Segoe UI Semibold", 11.5f);
-        TextRenderer.DrawText(g, initials.Length == 0 ? "?" : initials, font, circle, Color.White,
+        TextRenderer.DrawText(g, initials.Length == 0 ? "?" : initials, font, circle, themeRing.HasValue ? Color.White : Theme.Text,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }

@@ -8,6 +8,9 @@ public sealed class AppSettings
 {
     /// <summary>Closing the window leaves the app running in the notification area.</summary>
     public bool KeepInTray { get; set; } = true;
+    public bool AccountAlerts { get; set; } = true;
+    public bool AlertPreviews { get; set; } = true;
+    public bool AvatarThemeRing { get; set; }
     /// <summary>When Windows starts the app, it opens every signed-in account too.</summary>
     public bool OpenAllAtStartup { get; set; }
     /// <summary>Legacy shared folders. Users can only disable this option.</summary>

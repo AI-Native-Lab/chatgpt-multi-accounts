@@ -6,7 +6,7 @@ public static partial class ChatSync
     // message. Reconcile only the local host, after re-reading the committed threads and checking their files.
     static void SyncSidebar(Layout layout, Data target, Dictionary<string, string> aliases, Report report,
         Func<Window, bool>? stillClosed, HashSet<string> hidden, Dictionary<string, string> names,
-        HashSet<string> received, Writers writers)
+        HashSet<string> received, Writers writers, bool full)
     {
         var window = target.Window;
         string directory = Path.Combine(window.Home, "sqlite");
@@ -55,7 +55,11 @@ public static partial class ChatSync
             bool rename = names.TryGetValue(id, out string? name) && name != title && name == localTitle;
             var fields = new List<string>();
             if (rename) fields.Add($"display_title = {Sqlite.Quote(name)}");
-            // Catalog times are seconds. Never roll back activity already observed by the receiving app.
+            // Reindexing a batch can change the catalog timestamp on old imports without
+            // changing actual thread activity. Preserve genuinely newer native activity.
+            if (full && chat.Paginated && row[1] is long saved && saved > 0 && saved < Convert.ToDouble(old[2])
+                && row[2] is long activity && activity > 0 && activity == Convert.ToDouble(old[3]) && title == localTitle)
+                fields.Add($"source_updated_at = {saved}");
             if (row[1] is long updated && updated >= Convert.ToDouble(old[2]))
             {
                 if (updated > Convert.ToDouble(old[2])) fields.Add($"source_updated_at = {updated}");
@@ -75,6 +79,7 @@ public static partial class ChatSync
             fields.Add($"observation_sequence = MAX(COALESCE(observation_sequence, 0), {sequence})");
             string previous = old[5] is long n ? n.ToString() : "NULL";
             string unchanged = old[2] is double time ? FormattableString.Invariant($" AND source_updated_at IS {time:R}") : "";
+            if (old[3] is double last) unchanged += FormattableString.Invariant($" AND source_recency_at IS {last:R}");
             sql.Add($"UPDATE main.local_thread_catalog SET {string.Join(", ", fields)} "
                 + $"WHERE host_id = {host} AND thread_id = {Sqlite.Quote(id)} AND display_title IS {Sqlite.Quote(title)} "
                 + $"AND observation_sequence IS {previous}{unchanged} AND {guard};");

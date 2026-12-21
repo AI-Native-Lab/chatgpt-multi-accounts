@@ -6,7 +6,7 @@ namespace ChatGPTMultiAccounts.Core;
 /// <summary>Who a ChatGPT folder is signed in to, read from its <c>auth.json</c>.
 ///
 /// ChatGPT keeps its sign-in in <c>&lt;CODEX_HOME&gt;\auth.json</c>: the OAuth tokens and the ID token that names
-/// the account. Only the ID token's public claims (email, name, plan, workspace) are read here. The tokens are never
+/// the account. Only the selected workspace and the ID token's public claims are used here. The tokens are never
 /// copied, sent anywhere or shown, and every copy of ChatGPT signs in on its own, so no two copies ever share (and
 /// fight over) one set of tokens.</summary>
 public sealed record SignIn(string Mode = "chatgpt", string? Email = null, string? Name = null, string? Plan = null,
@@ -43,12 +43,17 @@ public sealed record SignIn(string Mode = "chatgpt", string? Email = null, strin
         if (Str(tokens["id_token"]) is not { Length: > 0 } idToken) return null;
         var claims = Claims(idToken) ?? new JsonObject();
         var auth = claims[AuthClaims] as JsonObject ?? new JsonObject();
+        // Switching Team <-> Personal updates account_id without necessarily
+        // reissuing the ID token. Its plan belongs to the original workspace.
+        string? issuedFor = Str(auth["chatgpt_account_id"]);
+        string? selected = Str(tokens["account_id"]);
+        if (string.IsNullOrWhiteSpace(selected)) selected = issuedFor;
         return new SignIn(mode,
             Email: Str(claims["email"]),
             Name: Str(claims["name"]),
-            Plan: Str(auth["chatgpt_plan_type"]),
+            Plan: selected == issuedFor || string.IsNullOrWhiteSpace(issuedFor) ? Str(auth["chatgpt_plan_type"]) : null,
             UserId: Str(auth["chatgpt_user_id"]) ?? Str(auth["user_id"]) ?? Str(claims["sub"]),
-            WorkspaceId: Str(auth["chatgpt_account_id"]) ?? Str(tokens["account_id"]));
+            WorkspaceId: selected);
     }
 
     /// <summary>The payload of a JWT, decoded without checking its signature: it only names the account.</summary>

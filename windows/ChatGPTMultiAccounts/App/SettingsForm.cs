@@ -33,6 +33,19 @@ sealed class SettingsForm : Form
 
         layout.Controls.Add(Section("This app"));
         layout.Controls.Add(Check("Keep running in the tray when closed", settings.KeepInTray, v => settings.KeepInTray = v));
+        layout.Controls.Add(Check("Use account colors around avatars", settings.AvatarThemeRing, v =>
+        {
+            settings.AvatarThemeRing = v;
+            model.RefreshColors();
+        }));
+        var alerts = Check("Show clickable account alerts", settings.AccountAlerts, v => settings.AccountAlerts = v);
+        var previews = Check("Show chat titles and reply previews", settings.AlertPreviews, v => settings.AlertPreviews = v);
+        previews.Margin = new Padding(20, 2, 0, 2);
+        previews.Enabled = alerts.Checked;
+        alerts.CheckedChanged += (_, _) => previews.Enabled = alerts.Checked;
+        layout.Controls.Add(alerts);
+        layout.Controls.Add(previews);
+        layout.Controls.Add(Note("Alerts use the account’s theme and raise its existing window. To prevent a second ChatGPT window, turn off ChatGPT in Windows Settings → System → Notifications. This affects all native ChatGPT alerts, even when the manager is closed."));
 
         layout.Controls.Add(Section("Startup"));
         bool startup = false;

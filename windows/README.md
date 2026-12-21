@@ -12,7 +12,7 @@ as the [macOS app](../macos), ported to C# / WinForms.
    SmartScreen may warn the first time because the file isn't signed: **More info → Run anyway**.
 
 Needs the ChatGPT desktop app that includes Codex, from the Microsoft Store (package `OpenAI.Codex`, checked with
-26.1103). Open it once before adding accounts.
+26.1215.5372.0). Open it once before adding accounts.
 
 ## Use
 
@@ -24,6 +24,7 @@ screen height. Longer lists scroll. You can still resize the window manually.
   and sign in with the other one. The account shows in the list as soon as it has signed in.
 - **Open** starts a signed-in account in its own window; **Show** brings an open one forward; **Close** quits that
   window, and the account stays signed in.
+  If the window was hidden with **X**, **Show** asks ChatGPT to restore it through the same profile's launcher.
 - **Open All** starts every signed-in account, and the main ChatGPT; **Close All** quits every account's window
   and leaves the main ChatGPT running.
 - The notification-area icon (next to the clock) lists the main ChatGPT and every account: one click opens it or
@@ -31,11 +32,35 @@ screen height. Longer lists scroll. You can still resize the window manually.
 - **Settings**: keep running in the notification area, start with Windows, open every account at startup, share local
   Codex projects and chats between all windows.
 
+### Plans and usage
+
+Each account card shows its local disk usage once for the whole profile. Below the account name the manager
+lists the workspaces reported by the active ChatGPT sign-in. The 5-hour and weekly figures show percentages
+remaining and the time until reset. Both countdowns update every minute even for closed accounts,
+using the last known reset times. When a timer reaches zero the card waits for a new limit reading.
+Exact token balances are unavailable.
+
+Select **Settings → This app → Use account colors around avatars** to add a ring around each
+account's initials. The ring uses the same profile color as the alert. Profiles without a configured
+color have a neutral avatar and no ring. The green Open indicator shows window status.
+
+The manager uses the installed Codex app server to request workspace metadata and rate limits from OpenAI.
+Opening a profile, signing in again or switching workspaces triggers a fresh limit check without waiting
+for chat synchronization. When switching between Team and personal Plus, the selected workspace takes
+precedence over the plan recorded at sign-in. The manager saves the matching reading as soon as it arrives,
+so switching back keeps both sets of limits. It also checks active workspaces about every five minutes and updates
+the countdown locally. A pending refresh keeps the last known reading visible. The manager never
+switches workspaces automatically. Inactive workspaces show the last known reading with a timestamp, or a
+prompt to switch to that workspace once. A workspace can appear as **Personal** or **Workspace** until
+Codex provides a plan name. The local cache under `%USERPROFILE%\.chatgpt-multi-accounts\usage` stores
+plan labels, limits, timestamps and hashed workspace identifiers. Chat messages are not used to calculate limits.
+
 ## Sharing local Codex projects and chats
 
 Enable **Settings → Data → Share local Codex projects and chats between all windows**. Sharing is off by default.
-Keep the manager running, including in the notification area. Version 0.1.1 checks for local changes about
-every four seconds and syncs open and closed profiles. Switching to another ChatGPT window also checks
+Keep the manager running, including in the notification area. Version 0.1.1 checks for local changes in a
+background task about every 2.5 seconds and schedules a full check every 45 seconds. Both open and closed
+profiles participate. The footer shows the last sync check. Switching to another ChatGPT window also checks
 for changes and retries pending work, starting with that profile. You can also choose **Settings → Data → Sync Now**.
 Finish a turn before continuing the conversation on another account. A new profile first needs ChatGPT to
 create its database.
@@ -46,6 +71,14 @@ create its database.
   ChatGPT 26.1215 shows only the chats in that table, so this is what makes them appear.
 - **Projects** (tables `projects` and `project_roots`) the window doesn't have are added too, and a copied chat goes
   into the window's own project for the same folder. Trusted folders in `config.toml` sync only while closed.
+- **Project layout** follows the main profile initially when all three sharing options are on.
+  Later reorders in any window propagate by folder. The manager aligns local project positions, sort preferences,
+  expanded lists, and activity times for matching chats. It can fold an unused metadata-free duplicate with
+  the same name and roots into the local project. Cloud projects remain account-specific.
+- **Automatic history repair** checks the paginated turn and message indexes as well as the conversation files.
+  The manager copies missing index rows from a compatible profile after verifying the file contents.
+  When Codex resumes a failed turn in a second file, the manager keeps both files and verifies the link,
+  byte offset and record count before switching profiles to the continuation. Conflicting histories stay separate.
 - **Renaming a chat** updates its local name, the name index (`session_index.jsonl`) and the sidebar.
   A new message isn't needed. If multiple profiles rename the same chat between syncs, only one name wins.
 - **A chat continued in one window** reaches the others on sync. The app appends complete lines to their copy
@@ -63,12 +96,17 @@ create its database.
   This leaves the original first message unchanged.
 - **Only active top-level chats** are shared by default. Reviews and sub-agent threads stay local.
   Archiving and deleting are independent options under **Data**, both off by default.
+- **Messages during a long turn** can reach another profile before the final answer. For compatible
+  paginated histories the manager copies complete lines up to the byte offset committed in Codex's
+  message index. It only appends to a matching prefix and never transfers ownership of a running task.
+  Wait for the original turn to finish before sending a message on another account.
 - **Busy conversations** wait until Codex releases its writer lock in the receiving window. The manager
   retries automatically and keeps syncing other conversations. A profile without compatible writer locks
   receives updates when closed. The manager never restarts ChatGPT to refresh a view.
 - **Resuming the same conversation** in two windows can add different settings to each local file.
-  If the prior turns match, the manager can append a completed turn to an uncompressed chat while
-  preserving the receiving profile's settings. Different messages still count as a conflict.
+  If the prior turns match, the manager can append a completed turn to an uncompressed chat.
+  Paginated indexes require matching byte offsets, so the receiving file can be backed up and replaced
+  with the verified complete copy. Different messages still count as a conflict.
 - **Database backups** go to `%USERPROFILE%\.chatgpt-multi-accounts\sharing\backups\<id>` before changes.
   The app keeps the latest five database backups. It moves extra chat files to the `duplicates` subfolder with
   their original relative paths. Those files remain available after the database backups rotate.
@@ -103,6 +141,38 @@ Limits:
 - Each window holds a copy of every chat, so this takes disk space.
 - ChatGPT doesn't document its databases. A table or column this needs that isn't there is skipped, with a line in the
   activity log, and the window opens as it is.
+
+### Account alerts
+
+**Settings → This app → Show clickable account alerts** is on by default. While the manager runs,
+it looks for notification records in local ChatGPT desktop logs. Its alerts show the account name or
+number and follow the profile's desktop colors. When available, a local chat title and a short preview
+of a completed answer appear on the banner. Turn off **Show chat titles and reply previews** to use
+generic messages. The manager does not write previews to the activity log. Click the banner to raise
+the issuer's existing window. For a known local conversation the manager passes its UUID to the
+running profile through the ChatGPT launcher. It verifies the profile and checks for an active
+local chat first. Generic test alerts and events without a conversation ID only raise the window.
+Closing the account also dismisses its alerts. To test activation without sending a message,
+open an extra account and choose **Test account alert** in its menu.
+
+To avoid opening an extra default ChatGPT window from a Windows banner, keep account alerts enabled
+and turn off **ChatGPT** under **Windows Settings → System → Notifications**. Leave notifications
+enabled inside ChatGPT so that the desktop app can still report events. This Windows preference affects
+every account and all native ChatGPT notifications for the current Windows user. The manager only shows
+supported local account events while it is running. To undo the change, turn **ChatGPT** back on
+in Windows Settings.
+
+The manager also handles clicks on native ChatGPT notifications while it is running. It matches a click
+to its sender using a temporary digest of the notification ID in memory. A click can also start a separate
+default ChatGPT browser through Windows. For up to eight seconds the manager checks for that window taking
+focus and tries to bring the original account back. It never clicks approval buttons, closes a browser
+or disables Windows notifications.
+
+If ChatGPT omits the click record, the manager can check the existing Windows push notification event log
+for the ChatGPT package after the notification service opens a new default window. A unique delivery record
+and an open sender are required. The manager leaves ambiguous activations alone. Windows may still open
+the default browser or limit foreground activation to flashing a taskbar button. In that case click the
+account alert shown by the manager.
 
 ### Migrating from shared folders
 
@@ -174,7 +244,7 @@ The rules are those of [docs/how-it-works.md](../docs/how-it-works.md). What is 
 | Starting a copy | `open -n -a ChatGPT --env … --args --user-data-dir=…` | `chatgpt-desktop.exe --user-data-dir=…` (the Store app's execution alias), with `CODEX_HOME`, `CODEX_ELECTRON_USER_DATA_PATH` and `CODEX_SPARKLE_ENABLED=false` in its environment |
 | Telling copies apart | `sysctl(KERN_PROCARGS2)` | each `ChatGPT.exe`'s command line, through WMI; helpers (`--type=`) are left out |
 | Quitting a copy | `NSRunningApplication.terminate()` | `WM_QUERYENDSESSION` + `WM_ENDSESSION` (`ENDSESSION_CLOSEAPP`) to its window, as Windows does when signing out; ChatGPT quits normally. Closing the window would only hide it in the notification area, so it isn't used. Nothing is force-quit. |
-| Bringing a copy forward | `NSRunningApplication.activate` | starting it again on the same folders: ChatGPT hands that start to the running copy, which shows its window |
+| Bringing a copy forward | `NSRunningApplication.activate` | Focus the profile's visible, interactive window by process ID. For a hidden or minimized window, let ChatGPT restore it through the same profile launcher. |
 | Browser extension | manifests under `~/Library/Application Support/<browser>/NativeMessagingHosts`; shared registry `~/Library/Application Support/OpenAI/Codex/chrome-native-hosts-v2.json` | the manifest `%LOCALAPPDATA%\OpenAI\extension\com.openai.codexextension.json` (and any other the browsers' `HKCU\Software\…\NativeMessagingHosts` keys point at); shared registry `%LOCALAPPDATA%\OpenAI\Codex\chrome-native-hosts-v2.json`. The Windows registry itself is only read. |
 | Dock icon setting | copied from the main ChatGPT before each start | not needed: Windows has no Dock icon setting |
 | Socket paths | 103 bytes at most, so account folders stay short | no such limit |

@@ -48,8 +48,8 @@ public static partial class ChatSync
             return coordination == null ? null : TryLock(Path.Combine(dir, id + ".lock"), true);
         }
 
-        // A loaded source can stay locked long after the last reply. In that case
-        // copy only after a complete turn, never while a tool or a model is working.
+        // A loaded source can stay locked long after the last reply. Full publication
+        // requires a complete turn. Indexed partial turns use a separate bounded path.
         public static bool Ready(Window source, Chat chat, string path)
         {
             if (source.Closed) return true;
@@ -74,7 +74,7 @@ public static partial class ChatSync
                     if (!line.RootElement.TryGetProperty("type", out var type) || type.GetString() != "event_msg") return false;
                     string? kind = line.RootElement.GetProperty("payload").GetProperty("type").GetString();
                     if (kind is "task_complete" or "turn_aborted") return true;
-                    if (kind is not ("token_count" or "thread_settings_applied" or "thread_name_updated")) return false;
+                    if (kind is not ("token_count" or "thread_settings_applied" or "thread_name_updated" or "item_completed")) return false;
                 }
             }
             catch (Exception e) when (e is IOException or JsonException or InvalidOperationException or KeyNotFoundException) { }

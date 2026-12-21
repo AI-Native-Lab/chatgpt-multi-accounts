@@ -22,6 +22,7 @@ public sealed record MainState(int? Pid, SignIn? SignIn, bool Installed)
 
 public sealed record Snapshot(MainState Main, List<AccountStatus> Accounts)
 {
+    internal Dictionary<int, DateTimeOffset> NoticeSources { get; init; } = new();
     /// <summary>How many ChatGPT accounts are open right now, the main one included.</summary>
     public int OpenCount => (Main.Running ? 1 : 0) + Accounts.Count(a => a.IsOpen);
     public List<AccountStatus> OpenAccounts => Accounts.Where(a => a.IsOpen).ToList();
@@ -36,7 +37,7 @@ public sealed record Snapshot(MainState Main, List<AccountStatus> Accounts)
 ///   way of sharing them), and the main ChatGPT is never quit or restarted. Live sharing respects Codex writer locks.
 /// - Each account signs in once, in its own copy of ChatGPT, on its own folders. Sign-ins are never copied between
 ///   folders, so no two copies ever share (and fight over) one set of tokens.
-/// - Nothing is force-quit: closing an account is like Windows signing out of it. Nothing is sent to OpenAI.</summary>
+/// - Nothing is force-quit. The separate usage reader requests account limits through Codex.</summary>
 public sealed class AccountManager
 {
     public Layout Layout { get; }
@@ -55,6 +56,17 @@ public sealed class AccountManager
 
     readonly IChatGPTControl chatgpt;
     readonly LiveSyncMonitor monitor = new();
+    public string? SyncStatus { get; private set; }
+
+    void RecordSync(ChatSync.Report report)
+    {
+        bool error = report.Notes.Any(n => n.StartsWith("Couldn't", StringComparison.Ordinal));
+        var pending = report.Deferred + report.Pending;
+        string status = error ? "Check Activity Log" : report.Conflicts > 0 ? "Conflicting versions kept" :
+            pending > 0 ? "Busy chats will retry automatically" : "Local chats checked";
+        SyncStatus = $"Live sync  •  {DateTime.Now:HH:mm}  •  {status}";
+        if (pending > 0 || error) monitor.Retry(Environment.TickCount64);
+    }
 
     public AccountManager(Layout layout, IChatGPTControl? chatgpt = null)
     {
@@ -85,7 +97,13 @@ public sealed class AccountManager
             else if (statuses.Take(i).FirstOrDefault(s => s.SignIn?.Identity == identity) is AccountStatus earlier)
                 statuses[i] = statuses[i] with { SameAs = $"“{earlier.DisplayName}”" };
         }
-        return new Snapshot(main, statuses);
+        var managed = statuses.Where(a => a.IsOpen).Select(a => a.Pid!.Value).ToHashSet();
+        if (main.Pid is int pid) managed.Add(pid);
+        return new Snapshot(main, statuses)
+        {
+            NoticeSources = chatgpt is SystemChatGPTControl system ? system.NoticeSources(managed)
+                : managed.ToDictionary(p => p, _ => DateTimeOffset.MinValue)
+        };
     }
 
     /// <summary>Finds an account by list number, name or email (ignoring case), or folder name.</summary>
@@ -195,7 +213,10 @@ public sealed class AccountManager
     public void OpenMain()
     {
         RequireChatGPT();
-        if (chatgpt.MainPid() is int pid) chatgpt.BringForward(pid);
+        if (chatgpt.MainPid() is int pid)
+        {
+            if (chatgpt.BringForward(pid)) return;
+        }
         else
         {
             if (ShareChats) ShareProjects();
@@ -273,7 +294,9 @@ public sealed class AccountManager
         if (!SyncChats || ShareChats) throw new MultiException("Turn on sharing local Codex projects and chats first.");
         var snapshot = Snapshot();
         monitor.Reset();
-        return SyncSummary(snapshot, GiveChats(null, progress, live: true), enabling: false);
+        var report = GiveChats(null, progress, live: true);
+        RecordSync(report);
+        return SyncSummary(snapshot, report, enabling: false);
     });
 
     public void SyncWhenChanged(Snapshot snapshot, int? activatedPid = null)
@@ -287,11 +310,11 @@ public sealed class AccountManager
                 ? MainId : snapshot.Accounts.FirstOrDefault(a => a.Pid == activatedPid)?.Id;
             if (!monitor.Due(homes, now, activated: first != null)) return;
             var report = WithLock(() => GiveChats(null, null, live: true, first: first));
-            if (report.Deferred + report.Pending > 0 || report.Notes.Any(n => n.StartsWith("Couldn't")))
-                monitor.Retry(Environment.TickCount64);
+            RecordSync(report);
         }
         catch (Exception e)
         {
+            SyncStatus = "Live sync  •  Retrying automatically";
             monitor.Retry(now);
             Log($"Couldn't refresh live chats: {e.Message}");
         }
@@ -311,8 +334,10 @@ public sealed class AccountManager
             if (report.Removed > 0)
                 message.Add($"Moved {Count(report.Removed, "duplicate chat", "duplicate chats")} to the backups folder.");
         }
-        else if (report.Renamed + report.ArchiveChanges + report.Deleted + report.Restored + report.Pins + report.Moved == 0)
+        else if (report.Renamed + report.ArchiveChanges + report.Deleted + report.Restored + report.Pins + report.Moved + report.Histories + report.Layouts == 0)
             message.Add("No chats or projects were changed.");
+        if (report.Histories > 0) message.Add($"Repaired {report.Histories} local turn indexes.");
+        if (report.Layouts > 0) message.Add("Aligned the local project layout.");
         if (report.Renamed + report.Pins > 0) message.Add($"Updated {report.Renamed} chat names and {report.Pins} pins.");
         if (report.Moved > 0) message.Add($"Updated project or section assignments for {Count(report.Moved, "chat", "chats")}.");
         if (report.ArchiveChanges > 0) message.Add($"Changed the archive status of {Count(report.ArchiveChanges, "chat", "chats")}.");
@@ -621,13 +646,44 @@ public sealed class AccountManager
         Log($"Opened {label} ({account.Id})");
     }
 
-    /// <summary>Raises the window, then starts the copy again on the same folders: ChatGPT hands that start to the
-    /// running copy, which shows its window even from the notification area. With the same CODEX_HOME, so even if the
-    /// copy has just quit, the new one opens on the right account.</summary>
+    internal bool IsNotificationLaunch(int pid, DateTimeOffset clicked) =>
+        chatgpt is SystemChatGPTControl system && system.IdentifyDefault(pid, clicked, true) == DefaultActivation.SystemToast;
+
+    internal DefaultActivation IdentifyDefault(int pid, DateTimeOffset clicked) =>
+        chatgpt is SystemChatGPTControl system ? system.IdentifyDefault(pid, clicked) : DefaultActivation.Other;
+
+    // Revalidate the PID and profile even if the
+    // manager was busy and the account was closed while the notification was visible.
+    internal bool FocusNotification(int pid, Account? account, bool allowReopen = true)
+    {
+        string? folder = account == null ? null : Layout.DataFolder(account);
+        if (pid <= 0 || !chatgpt.OwnsProcess(pid, folder)) return false;
+        if (chatgpt.BringForward(pid)) return true;
+        // A hidden issuer needs one activation, never another on a focus retry.
+        if (!allowReopen || !chatgpt.OwnsProcess(pid, folder)) return false;
+        if (account == null)
+        {
+            if (chatgpt.MainPid() != pid) return false;
+            chatgpt.LaunchMain();
+        }
+        else chatgpt.LaunchAccount(Layout.CodexHome(account), folder!);
+        return true;
+    }
+
+    internal bool OpenNotificationChat(int pid, Account? account, string? thread)
+    {
+        if (pid <= 0 || !Guid.TryParseExact(thread, "D", out var id) || id == Guid.Empty) return false;
+        string? folder = account == null ? null : Layout.DataFolder(account);
+        string home = account == null ? Layout.MainCodexHome : Layout.CodexHome(account);
+        if (!chatgpt.OwnsProcess(pid, folder) || SharedChats.NewestDatabase(home, "state") is not string database ||
+            new FileInfo(database).LinkTarget != null) return false;
+        var matches = Sqlite.ReadOnly(database, $"SELECT id FROM threads WHERE id={Sqlite.Quote(id.ToString("D"))} AND archived=0");
+        return matches.Count == 1 && chatgpt.NavigateLocal(pid, home, folder, id);
+    }
+
     void BringForward(Account account, int pid)
     {
-        chatgpt.BringForward(pid);
-        chatgpt.LaunchAccount(Layout.CodexHome(account), Layout.DataFolder(account));
+        if (!chatgpt.BringForward(pid)) chatgpt.LaunchAccount(Layout.CodexHome(account), Layout.DataFolder(account));
     }
 
     void Pause()

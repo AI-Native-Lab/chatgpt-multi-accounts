@@ -3,9 +3,8 @@ using ChatGPTMultiAccounts.Core;
 
 namespace ChatGPTMultiAccounts.App;
 
-/// <summary>The state the window and the tray menu show, and every action they offer. Anything that reads the
-/// accounts or starts and quits ChatGPT runs on one background queue, one thing at a time; the UI hears about it on
-/// its thread.</summary>
+/// <summary>Account changes and chat sync run on a serial queue. Read-only status checks and
+/// limit requests run independently so a large sync cannot delay sign-in detection.</summary>
 sealed class AppModel
 {
     public Snapshot? Snapshot { get; private set; }
@@ -21,6 +20,153 @@ sealed class AppModel
     bool refreshing;
     readonly ProfileFocus focus = new();
     long nextRefresh;
+    readonly Dictionary<string, UsageState> usage = new();
+    int readingLimits;
+    readonly CancellationTokenSource ending = new();
+    long lastMinute = -1;
+    readonly Dictionary<string, Color> colors = new();
+    public Color? AvatarColor(string id) => Settings.AvatarThemeRing && colors.TryGetValue(id, out var color) ? color : null;
+
+    public void RefreshColors()
+    {
+        colors.Clear();
+        if (Settings.AvatarThemeRing && Snapshot is { } snapshot)
+        {
+            var homes = snapshot.Accounts.Select(a => (a.Id, Home: Manager.Layout.CodexHome(a.Account)))
+                .Prepend((Id: "main", Home: Manager.Layout.MainCodexHome));
+            foreach (var (id, home) in homes)
+            {
+                var (surface, _) = AlertContent.ReadColors(home, Theme.Dark);
+                if (surface != null) colors[id] = ColorTranslator.FromHtml(surface);
+            }
+        }
+        Changed?.Invoke();
+    }
+    int syncing;
+    System.Threading.Timer? syncTimer;
+
+    // Run independently of WinForms WM_TIMER, tray visibility, modal dialogs and
+    // notification handling. Serialize with account operations, with at most one queued scan.
+    public void StartBackground()
+    {
+        syncTimer ??= new System.Threading.Timer(_ =>
+        {
+            if (Interlocked.Exchange(ref syncing, 1) != 0) return;
+            work.StartNew(() =>
+            {
+                try
+                {
+                    if (!ending.IsCancellationRequested && !Manager.ShareChats && Manager.SyncChats)
+                        Manager.SyncWhenChanged(Manager.Snapshot());
+                }
+                catch (Exception e) { AccountManager.AppendLog("Live sync failed. " + e.Message, Manager.Layout.LogFile); }
+                finally { Interlocked.Exchange(ref syncing, 0); }
+            });
+        }, null, 1000, 2500);
+    }
+
+    public void StopBackground() { syncTimer?.Dispose(); ending.Cancel(); }
+
+    public string PlanText(string id, SignIn login)
+    {
+        if (login.Mode != "chatgpt") return login.PlanName ?? "API key";
+        string current = UsageReader.Current(login);
+        if (!usage.TryGetValue(id, out var u) || u.Login != login)
+            return (login.PlanName ?? "ChatGPT") + "  •  Checking limits…";
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var lines = u.Rows.OrderByDescending(r => r.Workspace == current)
+            .Select(r => r.Describe(now, r.Workspace == current)).ToList();
+        string? status = u.Waiting || u.Schedule.Urgent ? "Checking limits…" : u.Schedule.Failed ? "Refresh pending" : null;
+        if (u.Rows.All(r => r.Workspace != current))
+            lines.Insert(0, (login.PlanName ?? "ChatGPT") + "  •  " + (status ?? "Limits unavailable"));
+        else if (status != null) lines[0] += "  •  " + status;
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    sealed class UsageState(string id, string home)
+    {
+        public readonly string Id = id, Home = home;
+        public readonly UsageRefresh Schedule = new();
+        public SignIn? Login;
+        public List<PlanUsage> Rows = new();
+        public CancellationTokenSource? Request;
+        public bool Waiting;
+    }
+
+    void ObserveUsage(Snapshot snapshot, IReadOnlyDictionary<string, long> stamps)
+    {
+        long now = Environment.TickCount64;
+        var keep = new HashSet<string>();
+        void Observe(string id, string home, SignIn? login, int? pid)
+        {
+            keep.Add(id);
+            if (!usage.TryGetValue(id, out var entry)) usage[id] = entry = new(id, home);
+            if (login?.Mode != "chatgpt") login = null;
+            if (entry.Login != login)
+            {
+                entry.Login = login;
+                entry.Rows = login == null ? new() : UsageReader.Cached(Manager.Layout, id, login);
+            }
+            entry.Schedule.Observe(login, pid, stamps.GetValueOrDefault(id), now);
+            if (entry.Schedule.Urgent || login == null) entry.Request?.Cancel();
+        }
+        Observe("main", Manager.Layout.MainCodexHome, snapshot.Main.SignIn, snapshot.Main.Pid);
+        foreach (var a in snapshot.Accounts) Observe(a.Id, Manager.Layout.CodexHome(a.Account), a.SignIn, a.Pid);
+        foreach (string id in usage.Keys.Except(keep).ToArray())
+        {
+            usage[id].Request?.Cancel();
+            usage.Remove(id);
+        }
+        RefreshLimits(now);
+    }
+
+    void RefreshLimits(long now)
+    {
+        if (ending.IsCancellationRequested || Snapshot == null || Snapshot.OpenCount == 0) return;
+        // Reserve capacity for a sign-in even while another account is doing a routine refresh.
+        foreach (var entry in usage.Values.Where(x => x.Schedule.Due(now)).OrderByDescending(x => x.Schedule.Urgent))
+        {
+            if (readingLimits >= (entry.Schedule.Urgent ? 3 : 2)) break;
+            if (entry.Login is SignIn login) ReadLimits(entry, login, now);
+        }
+    }
+
+    async void ReadLimits(UsageState entry, SignIn login, long now)
+    {
+        entry.Waiting = entry.Schedule.Urgent || entry.Rows.Count == 0;
+        long request = entry.Schedule.Begin(now);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ending.Token);
+        entry.Request = cancel;
+        readingLimits++;
+        bool success = false;
+        void Publish(List<PlanUsage> rows)
+        {
+            if (cancel.IsCancellationRequested || !entry.Schedule.Current(request)) return;
+            entry.Rows = rows;
+            entry.Waiting = false;
+            success = true;
+            Changed?.Invoke();
+        }
+        try
+        {
+            var rows = await Task.Run(() => UsageReader.Read(Manager.Layout, entry.Id, entry.Home, login, cancel.Token,
+                partial => ui.Post(_ => Publish(partial), null)));
+            Publish(rows);
+        }
+        catch (Exception e) { Debug.WriteLine(e.GetType().Name); }
+        finally
+        {
+            readingLimits--;
+            entry.Request = null;
+            entry.Waiting = false;
+            entry.Schedule.Finish(request, Environment.TickCount64, success);
+            if (!ending.IsCancellationRequested)
+            {
+                RefreshLimits(Environment.TickCount64);
+                Changed?.Invoke();
+            }
+        }
+    }
 
     public AppModel(AccountManager manager, AppSettings settings)
     {
@@ -70,37 +216,76 @@ sealed class AppModel
 
     public void Poll()
     {
-        if (refreshing) return;
         long now = Environment.TickCount64;
-        int pid = Settings.SyncCodexChats && !Settings.ShareCodexChats ? Native.ForegroundPid() : 0;
-        if (focus.Entered(Snapshot, pid, now)) Refresh(pid);
+        RefreshLimits(now);
+        long minute = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
+        if (Snapshot != null && minute != lastMinute)
+        {
+            lastMinute = minute;
+            RefreshColors();
+        }
+        int pid = Native.ForegroundPid();
+        if (focus.Entered(Snapshot, pid, now))
+        {
+            string? id = Snapshot!.Main.Pid == pid ? "main" : Snapshot.Accounts.Find(a => a.Pid == pid)?.Id;
+            if (id != null && usage.TryGetValue(id, out var entry)) entry.Schedule.Activated(now);
+            Refresh(Settings.SyncCodexChats && !Settings.ShareCodexChats ? pid : null);
+        }
         else if (now >= nextRefresh) Refresh();
     }
 
-    public void Refresh(int? activatedPid = null)
+    int maintenancePending;
+    public async void Refresh(int? activatedPid = null)
     {
-        if (refreshing) return;
+        if (refreshing || ending.IsCancellationRequested) return;
         refreshing = true;
-        nextRefresh = Environment.TickCount64 + 2000;
+        nextRefresh = Environment.TickCount64 + 1000;
         var previous = Snapshot;
-        work.StartNew(() =>
+        try
         {
-            Snapshot? snapshot = null;
-            string? problem = null;
-            try
+            var stamps = new Dictionary<string, long>();
+            var snapshot = await Task.Run(() =>
             {
-                snapshot = Manager.Snapshot();
-                if (previous != null && !Manager.ShareChats
-                    && ((previous.Main.Running && !snapshot.Main.Running)
-                        || previous.OpenAccounts.Any(old => snapshot.Accounts.Any(a => a.Id == old.Id && !a.IsOpen))))
-                    Manager.OnWindowClosed();
-                else Manager.SyncWhenChanged(snapshot, activatedPid);
-                // A copy of ChatGPT takes the browser extension over some seconds after it starts.
-                if (snapshot.OpenAccounts.Count > 0) Manager.KeepBrowserExtensionWithMain();
+                var current = Manager.Snapshot();
+                void Stamp(string id, string home)
+                {
+                    try { stamps[id] = File.GetLastWriteTimeUtc(Path.Combine(home, SignIn.File)).Ticks; }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
+                Stamp("main", Manager.Layout.MainCodexHome);
+                foreach (var a in current.Accounts) Stamp(a.Id, Manager.Layout.CodexHome(a.Account));
+                return current;
+            });
+            if (ending.IsCancellationRequested) return;
+            Snapshot = snapshot;
+            Problem = null;
+            ObserveUsage(snapshot, stamps);
+            bool closed = previous != null && !Manager.ShareChats &&
+                ((previous.Main.Running && !snapshot.Main.Running)
+                || previous.OpenAccounts.Any(old => snapshot.Accounts.Any(a => a.Id == old.Id && !a.IsOpen)));
+            if (maintenancePending == 0 || closed || activatedPid.HasValue)
+            {
+                maintenancePending++;
+                _ = work.StartNew(() =>
+                {
+                    try
+                    {
+                        if (ending.IsCancellationRequested) return;
+                        if (closed) Manager.OnWindowClosed();
+                        else if (activatedPid != null || !Manager.SyncChats) Manager.SyncWhenChanged(snapshot, activatedPid);
+                        if (snapshot.OpenAccounts.Count > 0) Manager.KeepBrowserExtensionWithMain();
+                    }
+                    catch (Exception e) { Post(() => Problem = e.Message); }
+                    finally { ui.Post(_ => maintenancePending--, null); }
+                });
             }
-            catch (Exception e) { problem = e.Message; }
-            Post(() => { Snapshot = snapshot; Problem = problem; refreshing = false; });
-        });
+        }
+        catch (Exception e) { Problem = e.Message; }
+        finally
+        {
+            refreshing = false;
+            if (!ending.IsCancellationRequested) Changed?.Invoke();
+        }
     }
 
     /// <summary>Read the account list for initial layout. Only screenshots need to wait for folder sizes.</summary>
@@ -108,6 +293,7 @@ sealed class AppModel
     {
         try { Snapshot = Manager.Snapshot(); Problem = null; }
         catch (Exception e) { Snapshot = null; Problem = e.Message; }
+        if (includeSizes) Sizes["main"] = Files.FolderSize(Manager.Layout.MainCodexHome);
         if (includeSizes)
             foreach (var status in Snapshot?.Accounts ?? new())
                 if (Manager.FolderSize(status) is long size) Sizes[status.Id] = size;
@@ -118,7 +304,7 @@ sealed class AppModel
     {
         Task.Run(() =>
         {
-            var sizes = new Dictionary<string, long>();
+            var sizes = new Dictionary<string, long> { ["main"] = Files.FolderSize(Manager.Layout.MainCodexHome) };
             foreach (var status in Snapshot?.Accounts ?? new())
                 if (Manager.FolderSize(status) is long size) sizes[status.Id] = size;
             Post(() => Sizes = sizes);

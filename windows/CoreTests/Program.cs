@@ -70,10 +70,42 @@ try
     Console.WriteLine("Opening and closing");
     int launches = fake.Launches.Count, raised = fake.Raised.Count;
     manager.Open("Work");
-    Check(fake.Raised.Count == raised + 1 && fake.Launches.Count == launches + 1 && fake.Running.Count == 2,
-        "opening an open account raises it and hands a start to it, without a second copy");
-    Check(fake.Launches.Last().CodexHome == layout.CodexHome(work), "…on its own CODEX_HOME");
+    Check(fake.Raised.Count == raised + 1 && fake.Launches.Count == launches && fake.Running.Count == 2,
+        "opening an open account raises it without starting another process");
+    int origin = snap.Accounts[0].Pid!.Value;
+    Check(manager.FocusNotification(origin, work) && fake.Raised.Last() == origin && fake.Launches.Count == launches,
+        "a notification click raises only the issuer");
+    Check(!manager.FocusNotification(origin, unnamed) && !manager.FocusNotification(origin, null), "a PID on another profile is rejected");
+    fake.Hidden.Add(origin);
+    manager.Open("Work");
+    Check(fake.Launches.Count == launches + 1 && fake.Launches.Last() == (layout.CodexHome(work), layout.DataFolder(work)) &&
+          fake.PidUsing(layout.DataFolder(work)) == origin && fake.MainLaunches == 0,
+        "Show after X uses the running account's launcher and keeps its PID");
+    Check(!manager.FocusNotification(origin, work, allowReopen: false) && fake.Launches.Count == launches + 1,
+        "a delayed focus retry never launches a hidden window again");
+    Check(manager.FocusNotification(origin, work) && fake.Launches.Count == launches + 2 &&
+          fake.Launches.Last().Data == layout.DataFolder(work), "a generic alert reopens only its hidden issuer");
+    fake.Hidden.Add(fake.MainPid()!.Value);
+    manager.OpenMain();
+    Check(fake.MainLaunches == 1 && fake.Launches.Count == launches + 2, "Show after X on main uses only its own launcher");
+    launches = fake.Launches.Count;
+    string noticeId = Guid.NewGuid().ToString();
+    string alertDb = Path.Combine(layout.CodexHome(work), "state_5.sqlite");
+    Sqlite.Execute(alertDb, $"CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER);INSERT INTO threads VALUES('{noticeId}',0);");
+    Check(manager.OpenNotificationChat(origin, work, noticeId) &&
+          fake.Navigation.Single() == (origin, layout.CodexHome(work), layout.DataFolder(work), Guid.Parse(noticeId)) &&
+          fake.Launches.Count == launches,
+        "click navigation targets the local UUID and the sender's own home and window data");
+    fake.Hidden.Clear();
+    Check(!manager.OpenNotificationChat(origin, work, noticeId + "?prompt=x") &&
+          !manager.OpenNotificationChat(origin, work, Guid.NewGuid().ToString()) &&
+          !manager.OpenNotificationChat(origin, unnamed, noticeId) && !manager.OpenNotificationChat(origin, work, null),
+        "missing, injected or wrong-profile navigation is rejected");
+    Sqlite.Execute(alertDb, "UPDATE threads SET archived=1;");
+    Check(!manager.OpenNotificationChat(origin, work, noticeId) && fake.Navigation.Count == 1, "an archived conversation is not reopened");
+    File.Delete(alertDb);
     Check(manager.Close("Work").Contains("Closed"), "closing it");
+    Check(!manager.FocusNotification(origin, work) && fake.Launches.Count == launches, "a late click never opens a replacement window");
     Check(!manager.Snapshot().Accounts[0].IsOpen && fake.MainRunning, "it is closed, the main ChatGPT still runs");
     Check(manager.Snapshot().Accounts[0].IsSignedIn, "and stays signed in");
     Check(manager.Close("Work").Contains("isn't open"), "closing it again says so");
@@ -1141,7 +1173,7 @@ try
     using (LockFile(LockPath(local, "common")))
     {
         Check(LiveSync().Deferred > 0 && !Ids(remote).Contains("common"), "an unfinished turn in a live source stays private until complete");
-        File.AppendAllText(ChatPath(local, "common"), Event("task_complete", ""));
+        File.AppendAllText(ChatPath(local, "common"), Event("task_complete", "") + Event("item_completed", ""));
         using (LockFile(LockPath(remote, "common")))
             Check(LiveSync().Deferred > 0 && !Ids(remote).Contains("common"), "a target writer lock prevents inserting a chat");
         var firstLive = LiveSync();
@@ -1231,6 +1263,336 @@ try
     Check(monitor.Due(roots, 29001) && !monitor.Due(roots, 33001), "a native reindex is detected even if all chat files are unchanged");
     Sqlite.Execute(Database(local), "UPDATE threads SET recency_at=12 WHERE id='other-chat'");
     Check(monitor.Due(roots, 37001), "a change to recency alone can refresh the sidebar");
+
+    Console.WriteLine("Paginated history, continuation files and project order");
+    var repairLayout = new Layout { Home = Path.Combine(root5, "index-repair") };
+    string primary = Path.Combine(repairLayout.Home, "main"), replica = Path.Combine(repairLayout.Home, "replica");
+    var pair = new[] { new ChatSync.Window("main", "main", primary, false), new ChatSync.Window("replica", "replica", replica, false) };
+    string tid = Guid.NewGuid().ToString(), suffix = Guid.NewGuid().ToString();
+    string rollout = R(tid), continuation = R(tid + "_" + suffix);
+    string header = JsonSerializer.Serialize(new { type = "session_meta", payload = new { id = tid } }) + "\n";
+    string ancestor = header + Event("task_started", "") + Event("task_complete", "");
+    string abandoned = Event("task_started", "") + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"error\":{\"code\":\"failed\"}}}\n";
+    string segment = JsonSerializer.Serialize(new { type = "session_meta", payload = new { id = tid, history_base = new
+        { thread_id = tid, end_byte_offset = Encoding.UTF8.GetByteCount(ancestor), end_ordinal_exclusive = 3 } } }) + "\n"
+        + Event("task_started", "") + Event("task_complete", "");
+    static string HistoryFile(string home) => Path.Combine(home, "thread_history_1.sqlite");
+    static string SettingsFile(string home) => Path.Combine(home, ".codex-global-state.sqlite");
+    foreach (var w in pair)
+    {
+        Directory.CreateDirectory(w.Home);
+        Db(w.Home);
+        Sqlite.Execute(Database(w.Home), "ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';" +
+            "ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER DEFAULT 1000;");
+        Put(w.Home, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+        Put(w.Home, rollout, ancestor + abandoned);
+        Sqlite.Execute(HistoryFile(w.Home), "CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER);" +
+            "CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,PRIMARY KEY(thread_id,turn_id));" +
+            "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,PRIMARY KEY(thread_id,item_id));" +
+            "CREATE TABLE thread_realtime_items(thread_id TEXT,item_id TEXT,PRIMARY KEY(thread_id,item_id));");
+        string prefix = w == pair[0] ? "a" : "b";
+        Project(w.Home, prefix + "1", @"C:\foo");
+        Project(w.Home, prefix + "2", @"C:\bar");
+        Sqlite.Execute(Database(w.Home), $"UPDATE projects SET position=0 WHERE id='{prefix}{(prefix == "a" ? 1 : 2)}'");
+        Sqlite.Execute(SettingsFile(w.Home), "CREATE TABLE settings(scope TEXT,key TEXT,value TEXT);" +
+            $"INSERT INTO settings VALUES('electron-owner-atoms:{prefix}','unified-sidebar-project-order-v1'," +
+            $"'[\"codex:project:{prefix}2\",\"chatgpt:project:{prefix}\",\"codex:project:{prefix}1\"]');");
+    }
+    Put(primary, continuation, segment);
+    Row(primary, tid, continuation, 1000);
+    Row(replica, tid, rollout, 8000);
+    Sqlite.Execute(Database(primary), "UPDATE threads SET recency_at_ms=4000");
+    foreach (var (id, body) in new[] { (tid, ancestor + abandoned), (suffix, segment) })
+        Sqlite.Execute(HistoryFile(primary), $"INSERT INTO thread_history_projection_state VALUES('{id}',{Encoding.UTF8.GetByteCount(body)},5);" +
+            $"INSERT INTO thread_turns VALUES('{id}','turn'); INSERT INTO thread_items VALUES('{id}','text');");
+    ChatSync.Report Repair() => ChatSync.Run(repairLayout, pair, options: liveOptions);
+    using (LockFile(LockPath(replica, tid)))
+        Check(Repair().Deferred > 0 && !File.Exists(Path.Combine(replica, continuation)), "a loaded conversation keeps its writer lock");
+    var healed = Repair();
+    Check(healed.Histories == 2 && Text(Path.Combine(replica, continuation)) == segment &&
+        Text(Path.Combine(replica, rollout)) == ancestor + abandoned && ((string)Get(replica, tid)![0]!).EndsWith(continuation),
+        "repairs both paginated indexes and switches to the verified segment without rewriting the ancestor");
+    Check(Repair().Histories == 0, "a repaired history stays stable");
+    Sqlite.Execute(HistoryFile(replica), $"DELETE FROM thread_items WHERE thread_id='{suffix}'");
+    Check(Repair().Histories == 1 && Sqlite.ReadOnly(HistoryFile(replica), "SELECT * FROM thread_items").Count == 2,
+        "an index losing an item is repaired even when file size and cursor are unchanged");
+    foreach (var path in new[] { primary, replica })
+        Sqlite.Execute(HistoryFile(path), "ALTER TABLE thread_turns ADD COLUMN status TEXT DEFAULT 'completed'");
+    Sqlite.Execute(HistoryFile(replica), $"UPDATE thread_turns SET status='inProgress' WHERE thread_id='{suffix}'");
+    Check(Repair().Histories == 1 && (string?)Sqlite.ReadOnly(HistoryFile(replica),
+        $"SELECT status FROM thread_turns WHERE thread_id='{suffix}'")[0][0] == "completed" && Repair().Histories == 0,
+        "an unchanged cursor cannot hide a completed turn and the repair settles");
+    string extra = Path.Combine(repairLayout.Home, "active");
+    Directory.CreateDirectory(extra);
+    Db(extra);
+    Sqlite.Execute(Database(extra), "ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';");
+    Put(extra, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+    Put(extra, rollout, ancestor + abandoned);
+    Put(extra, continuation, segment + Event("task_started", ""));
+    Row(extra, tid, continuation, 10000);
+    File.Copy(HistoryFile(primary), HistoryFile(extra));
+    Sqlite.Execute(HistoryFile(extra), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset=next_rollout_byte_offset+5 WHERE thread_id='{suffix}';");
+    Sqlite.Execute(HistoryFile(replica), $"DELETE FROM thread_items WHERE thread_id='{suffix}'");
+    using (LockFile(LockPath(extra, tid)))
+    {
+        var fallback = ChatSync.Run(repairLayout, [..pair,new("active","active",extra,false)], [pair[1].Id], options: liveOptions);
+        Check(fallback.Histories == 1 && Text(Path.Combine(replica, continuation)) == segment,
+            "a longer unfinished rollout does not block the last confirmed index from an idle profile");
+    }
+    string FirstProject(string home) => (string)Sqlite.ReadOnly(Database(home), "SELECT id FROM projects ORDER BY position")[0][0]!;
+    Check(FirstProject(replica) == "b1" && (string?)Sqlite.ReadOnly(SettingsFile(replica), "SELECT value FROM settings")[0][0]
+        == "[\"codex:project:b1\",\"chatgpt:project:b\",\"codex:project:b2\"]", "project order maps local IDs and preserves cloud entries");
+    Sqlite.Execute(Database(replica), "UPDATE projects SET position=1-position");
+    Check(Repair().Layouts > 0 && FirstProject(primary) == "a2" && Repair().Layouts == 0, "a reorder from a secondary account propagates once");
+    Sqlite.Execute(Database(replica), $"UPDATE threads SET rollout_path={Sqlite.Quote(@"\\?\" + Path.Combine(replica, rollout))}");
+    File.AppendAllText(Path.Combine(replica, rollout), Event("task_started", "") + Event("task_complete", ""));
+    Check(Repair().Deferred > 0 && ((string)Get(replica, tid)![0]!).EndsWith(rollout),
+        "a successful independent branch is never replaced by a continuation");
+
+    Console.WriteLine("Committed messages during a live paginated turn");
+    foreach (var w in pair)
+        Sqlite.Execute(HistoryFile(w.Home),
+            "ALTER TABLE thread_items ADD COLUMN rollout_ordinal INTEGER; ALTER TABLE thread_items ADD COLUMN item_type TEXT;" +
+            "ALTER TABLE thread_items ADD COLUMN turn_id TEXT; ALTER TABLE thread_turns ADD COLUMN rollout_ordinal INTEGER;");
+    string streaming = Guid.NewGuid().ToString();
+    string activePath = R(streaming);
+    string firstPart = JsonSerializer.Serialize(new { type = "session_meta", payload = new { id = streaming } }) + "\n"
+        + Event("task_started", "") + Event("user_message", "new work");
+    int firstBytes = Encoding.UTF8.GetByteCount(firstPart);
+    Put(primary, activePath, firstPart + "{\"pending\":");
+    Row(primary, streaming, activePath, 9000);
+    Sqlite.Execute(HistoryFile(primary), $"INSERT INTO thread_history_projection_state VALUES('{streaming}',{firstBytes},3);" +
+        $"INSERT INTO thread_turns VALUES('{streaming}','running','inProgress',1);" +
+        $"INSERT INTO thread_items VALUES('{streaming}','ask',2,'userMessage','running');");
+    string received = Path.Combine(replica, activePath);
+    using (LockFile(LockPath(primary, streaming)))
+    {
+        using (LockFile(LockPath(replica, streaming)))
+            Check(Repair().Deferred > 0 && !File.Exists(received), "an active source cannot write into an occupied recipient");
+        var checkpointReport = Repair();
+        Check(File.Exists(received) && Text(received) == firstPart && checkpointReport.Histories > 0 &&
+            Sqlite.ReadOnly(HistoryFile(replica), $"SELECT item_id FROM thread_items WHERE thread_id='{streaming}'").Count == 1,
+            "a live user message and its index are published without the unindexed partial line");
+        string activeSource = Path.Combine(primary,activePath);
+        File.AppendAllText(activeSource, "true}\n" + Event("agent_message", "still working"));
+        long bytesNow = new FileInfo(activeSource).Length;
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={bytesNow-1},next_rollout_ordinal=5 WHERE thread_id='{streaming}';" +
+            $"INSERT INTO thread_items VALUES('{streaming}','progress',4,'agentMessage','running');");
+        Repair();
+        Check(Text(received) == firstPart, "a cursor inside a record is rejected");
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={bytesNow} WHERE thread_id='{streaming}';");
+        Repair();
+        Check(Text(received) == Text(activeSource) && Repair().Histories == 0, "an additional indexed assistant message arrives before completion without a loop");
+        File.AppendAllText(activeSource, Event("token_count", ""));
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=6 WHERE thread_id='{streaming}';");
+        Repair();
+        Check(new FileInfo(received).Length == bytesNow, "token events alone do not trigger intermediate publication");
+        File.AppendAllText(activeSource, Event("task_complete", ""));
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=7 WHERE thread_id='{streaming}';" +
+            $"UPDATE thread_turns SET status='completed' WHERE thread_id='{streaming}';");
+        Repair();
+        Check(Text(received) == Text(activeSource) && (string?)Sqlite.ReadOnly(HistoryFile(replica),
+            $"SELECT status FROM thread_turns WHERE thread_id='{streaming}'")[0][0] == "completed", "the final answer replaces the in-progress status");
+    }
+
+    Console.WriteLine("Native notification routing");
+    var instant = new DateTimeOffset(2026, 12, 20, 12, 34, 56, TimeSpan.Zero);
+    string noticeRoot = Path.Combine(root5, "notices");
+    string logFolder = Directory.CreateDirectory(Path.Combine(noticeRoot, "2026", "12", "20")).FullName;
+    string LogName(int pid, int thread) => Path.Combine(logFolder, $"codex-desktop-{Guid.NewGuid()}-{pid}-t{thread}-i1-123456-0.log");
+    string validLog = LogName(42,0);
+    const string record = "2026-12-20T12:34:56.000Z info [desktop-notifications] ";
+    const string clickRecord = record + "notification click open notificationId=demo\n";
+    var alerts = new NotificationMonitor(instant, noticeRoot);
+    File.WriteAllText(LogName(21,0), clickRecord);
+    File.WriteAllText(LogName(42,5), clickRecord);
+    File.WriteAllText(validLog, "quoted " + clickRecord + clickRecord.Replace("12:34:56", "12:30:56") +
+        record + "show notification actionCount=0 kind=question notificationId=ask\n" + clickRecord.TrimEnd());
+    var displayed = alerts.Read([42], instant);
+    Check(displayed is [{ Pid: 42, Kind: "question" }], "recognizes requests and ignores helper processes, stale, quoted and partial records");
+    File.AppendAllText(validLog, "\n" + clickRecord);
+    Check(alerts.Read([42], instant) is [{ Pid: 42, Kind: null }] && alerts.Read([42], instant).Count == 0,
+        "a split and duplicated click record routes to its issuing PID exactly once");
+
+    string defaultLog = LogName(71, 0);
+    const string sent = record + "show notification actionCount=0 kind=turn-complete notificationId=completion\n";
+    const string opened = record + "emit action actionId=test actionType=open notificationId=completion\n";
+    File.WriteAllText(defaultLog, opened + clickRecord.Replace("demo", "completion"));
+    File.AppendAllText(validLog, sent + sent.Replace("completion", "other") +
+        record + "notification action actionId=button actionType=approve-for-session notificationId=other\n");
+    var forwarded = alerts.Read([42, 71], instant.AddSeconds(3));
+    Check(forwarded.Count == 3 && forwarded.Where(x => x.Kind == null).ToList() is [{ Pid: 42 }],
+        "the exact sender wins across two browser logs, same-time sends, and duplicate open callbacks");
+    File.AppendAllText(defaultLog, opened.Replace("completion", "other"));
+    Check(alerts.Read([71], instant.AddSeconds(4)).Count == 0, "a closed sender is never redirected to the main account");
+    var history = new NotificationMonitor(instant.AddSeconds(1), noticeRoot);
+    File.AppendAllText(defaultLog, opened.Replace("56.000", "57.500"));
+    Check(history.Read([42, 71], instant.AddSeconds(2)) is [{ Pid: 42, Kind: null }],
+        "a new manager uses earlier send records without replaying the old alerts");
+    File.AppendAllText(validLog, sent.Replace("completion", "both"));
+    File.AppendAllText(defaultLog, sent.Replace("completion", "both") + opened.Replace("completion", "both").Replace("56.000", "58.000"));
+    Check(history.Read([42, 71], instant.AddSeconds(3)).Count == 0, "ambiguous notification identifiers do not switch windows");
+    File.AppendAllText(defaultLog, opened.Replace("completion", "other").Replace("56.000", "59.000"));
+    Check(history.Read([42, 71], instant.AddSeconds(3), new Dictionary<int, DateTimeOffset> { [42] = instant.AddSeconds(2) }).Count == 0,
+        "an old identifier cannot activate a new process with a recycled PID");
+    var guard = new NotificationFocus(42, instant, 100);
+    var delayed = instant.AddSeconds(5);
+    Check(!guard.Candidate(42, instant) && guard.Candidate(71, delayed)
+        && guard.Restore(DefaultActivation.SystemToast, delayed, 120, 120) && !guard.Candidate(71, delayed),
+        "a second default browser launched by Windows can take focus five seconds later and is corrected only once");
+    Check(!guard.Candidate(72, instant.AddSeconds(9)), "recovery ends after the toast activation window");
+    var existing = new NotificationFocus(42, instant, 100);
+    Check(existing.Restore(DefaultActivation.Existing, instant.AddSeconds(1), 100, 100) &&
+        !existing.Restore(DefaultActivation.Existing, instant.AddSeconds(1), 110, 110),
+        "an existing default browser is corrected only before a subsequent manual switch");
+    var switched = new NotificationFocus(42, instant, 100);
+    Check(!switched.Restore(DefaultActivation.Other, instant.AddSeconds(1), 100, 100)
+        && !switched.Restore(DefaultActivation.SystemToast, delayed, 100, 100), "switching to a different app cancels recovery");
+    Check(!guard.Restore(DefaultActivation.SystemToast, delayed, 120, 121), "input while checking the foreground app cancels a focus attempt");
+    string permRoot = Path.Combine(root5, "permissions", "2026", "12", "20");
+    Directory.CreateDirectory(permRoot);
+    string permLog = Path.Combine(permRoot, Path.GetFileName(validLog));
+    var permissions = new NotificationMonitor(instant, Path.Combine(root5, "permissions"));
+    string requestLine = $"2026-12-20T12:34:56.000Z info [electron-message-handler] [desktop-notifications] show notification conversationId={tid} kind=permission rendererWebContentsId=1\n";
+    const string forwarding = "2026-12-20T12:34:56.000Z info [notifications-service] [desktop-notifications] forward show kind=permission notificationId=ask1\n";
+    const string approval = record + "show notification actionCount=3 kind=permission notificationId=ask1\n";
+    File.WriteAllText(permLog, requestLine + forwarding);
+    Check(permissions.Read([42], instant).Count == 0, "preparing a permission request never generates a premature banner");
+    File.AppendAllText(permLog, approval + requestLine + forwarding + approval.Replace("ask1","ask2"));
+    var approvalNotices = permissions.Read([42], instant);
+    Check(approvalNotices.Count == 2 && approvalNotices[0].Thread == tid && approvalNotices[1].Thread == null,
+        "permission banners require an exact forwarded ID to navigate, including across reads");
+
+    var systemEvents = new List<WindowsToast.Entry> {
+        new(2418, 77, "abc", instant.AddMilliseconds(10)), new(3054, 77, "abc", delayed.AddMilliseconds(13)),
+        new(2418, 77, "other", instant.AddSeconds(3)) };
+    Check(WindowsToast.Match(systemEvents, delayed) == instant.AddMilliseconds(10),
+        "a unique tracking ID ties Windows activation to its delivery even when another toast arrived later");
+    Check(WindowsToast.Match([..systemEvents, new(3054, 77, "other", delayed)], delayed) == null &&
+        WindowsToast.Match([..systemEvents, new(2418, 77, "near", instant.AddMilliseconds(40))], delayed) == null &&
+        WindowsToast.Match([systemEvents[0], new(3054, 78, "abc", delayed)], delayed) == null,
+        "an ambiguous delivery, simultaneous cancellation or changed notification service cannot route a toast");
+    var recovery = new NotificationMonitor(instant, noticeRoot);
+    recovery.Read([42], instant);
+    var sources = new Dictionary<int, DateTimeOffset> { [42] = instant.AddMinutes(-3), [71] = delayed };
+    Check(recovery.Recover(71, sources, delayed.AddSeconds(1), (_, _) => true, _ => instant) == null,
+        "multiple profile log entries close to the same delivery are not guessed");
+    string unique = sent.Replace("completion", "unique").Replace("56.000", "58.000");
+    File.AppendAllText(validLog, unique);
+    var resolver = new NotificationMonitor(instant.AddSeconds(1), noticeRoot);
+    resolver.Read([42], instant.AddSeconds(2));
+    var afterStart = delayed.AddSeconds(2);
+    Check(resolver.Recover(71, sources, afterStart, (_, _) => true, _ => instant.AddSeconds(2)) is {Pid:42,Kind:null} &&
+          resolver.Recover(71, sources, afterStart, (_, _) => true, _ => instant.AddSeconds(2)) == null,
+        "when the browser omitted its callback, a verified foreground toast launch recovers exactly once");
+    var manualLaunch = new NotificationMonitor(instant.AddSeconds(1), noticeRoot);
+    manualLaunch.Read([42], instant.AddSeconds(2));
+    Check(manualLaunch.Recover(71, sources, afterStart, (_, _) => false, _ => instant.AddSeconds(2)) == null,
+        "a manual start, approval button or ordinary dismissal does not qualify as a toast body activation");
+
+    var localIdentity = AlertContent.LocalIds($"turn-[\"ignored\",\"ignored\",\"local\",\"{tid}\",\"{suffix}\"]");
+    Check(localIdentity == (tid, suffix) && AlertContent.LocalIds($"turn-[null,null,\"remote\",\"{tid}\",\"{suffix}\"]") == (null, null)
+        && AlertContent.LocalIds("turn-[") == (null, null), "previews require a local conversation and ignore malformed and remote identifiers");
+    var colors = AlertContent.Colors(["[desktop]", "appearanceTheme = \"dark\"", "[desktop.appearanceDarkChromeTheme]",
+        "surface = \"#0d767d\"", "ink = \"#ffffff\"", "[desktop.appearanceDarkChromeTheme.semanticColors]", "surface = \"#ffff00\""], false);
+    Check(colors == ("#0d767d", "#ffffff") && AlertContent.Colors(["[desktop.appearanceDarkChromeTheme]", "surface = \"invalid\""], true).Surface == null,
+        "an account's chosen appearance overrides the system mode and unrelated or invalid colors are ignored");
+    var hidden = AlertContent.Read(replica, new DesktopNotice(42, "turn-complete", instant), false);
+    Check(hidden.Title == "Turn complete" && hidden.Body == "ChatGPT finished a turn.", "disabled previews never look up the latest response");
+    Sqlite.Execute(Database(replica), $"ALTER TABLE threads ADD COLUMN name TEXT;UPDATE threads SET name='Local task' WHERE id='{streaming}';");
+    Sqlite.Execute(HistoryFile(replica), "ALTER TABLE thread_turns ADD COLUMN final_agent_item_id TEXT;" +
+        "ALTER TABLE thread_items ADD COLUMN item_json TEXT;" +
+        $"UPDATE thread_turns SET final_agent_item_id='progress',turn_id='{suffix}' WHERE thread_id='{streaming}';" +
+        $"UPDATE thread_items SET item_json='{{\"text\":\"OK\"}}', turn_id='{suffix}' WHERE thread_id='{streaming}' AND item_id='progress';");
+    var preview = new DesktopNotice(42, "turn-complete", instant) { Thread = streaming, Turn = suffix };
+    Check(AlertContent.Read(replica, preview, false) is { Title: "Local task", Body: "OK" } && AlertContent.Read(replica, preview with { Turn = tid }, false).Body != "OK",
+        "a banner can only display the final assistant reply from the exact turn that emitted it");
+
+    Console.WriteLine("Usage windows and workspace separation");
+    var quotaUser = new SignIn(Email: "a@example.com", Plan: "team", UserId: "test", WorkspaceId: "work");
+    var quotaSchedule = new UsageRefresh();
+    quotaSchedule.Observe(quotaUser, null, 11, 1000);
+    var backgroundRead = quotaSchedule.Begin(1000);
+    quotaSchedule.Finish(backgroundRead, 1010, true);
+    quotaSchedule.Observe(quotaUser, 123, 11, 2000);
+    Check(quotaSchedule.Urgent && quotaSchedule.Due(2000), "opening a cached account immediately refreshes usage");
+    var beforeSignIn = quotaSchedule.Begin(2000);
+    quotaSchedule.Observe(quotaUser, 123, 12, 2100);
+    Check(!quotaSchedule.Current(beforeSignIn) && !quotaSchedule.Finish(beforeSignIn, 2200, true) &&
+        quotaSchedule.Due(2200), "a new sign-in to the same account supersedes an unfinished read");
+    var loggedIn = quotaSchedule.Begin(2200);
+    quotaSchedule.Finish(loggedIn, 2300, true);
+    quotaSchedule.Observe(quotaUser, 123, 12, 2400);
+    Check(!quotaSchedule.Due(2400) && !quotaSchedule.Due(302299) && quotaSchedule.Due(302300),
+        "unchanged account checks do not repeatedly request limits");
+    quotaSchedule.Observe(quotaUser with { WorkspaceId = "personal" }, 123, 12, 2600);
+    Check(quotaSchedule.Urgent && quotaSchedule.Due(2600), "workspace switches bypass the five-minute interval");
+    var stale = quotaSchedule.Begin(2600);
+    quotaSchedule.Observe(null, 123, 13, 2700);
+    Check(!quotaSchedule.Finish(stale, 2800, true) && !quotaSchedule.Due(3000), "a late reply cannot restore signed-out data");
+    quotaSchedule.Observe(quotaUser, 123, 14, 3100);
+    var afterLogin = quotaSchedule.Begin(3100);
+    quotaSchedule.Finish(afterLogin, 3200, false);
+    Check(quotaSchedule.Failed && !quotaSchedule.Due(7199) && quotaSchedule.Due(7200),
+        "an unavailable server during sign-in retries after four seconds");
+    quotaSchedule.Finish(quotaSchedule.Begin(7200), 7300, true);
+    quotaSchedule.Activated(7500);
+    Check(!quotaSchedule.Due(7500), "quick focus changes do not cause duplicate reads");
+    quotaSchedule.Activated(25000);
+    Check(quotaSchedule.Due(25000), "returning to an account requests current usage");
+    quotaSchedule.Finish(quotaSchedule.Begin(25000), 25100, true);
+    quotaSchedule.Observe(quotaUser, 124, 14, 25200);
+    Check(quotaSchedule.Due(25200), "a restarted window refreshes despite the same login");
+    Check(AlertContent.Colors(["[desktop]", "appearanceTheme = \"dark\""], true).Surface == null &&
+        AlertContent.ReadColors(Path.Combine(root5, "no-color"), false).Surface == null,
+        "the default and missing profile configurations have no invented theme color");
+    var sessionsJson = JsonNode.Parse("""{"sessions":[{"isActive":true,"selectedWorkspaceAccountId":"work","workspaces":[{"accountId":"work"},{"accountId":"home","kind":"personal"},{"accountId":"closed","isDeactivated":true}]}]}""")!;
+    var limitsJson = JsonNode.Parse("""{"accountId":"work","rateLimits":{"planType":"team","primary":{"windowDurationMins":10080,"usedPercent":79,"resetsAt":202600},"secondary":{"windowDurationMins":300,"usedPercent":14,"resetsAt":6160}}}""")!;
+    var plans = UsageReader.Parse(quotaUser, sessionsJson, limitsJson, new(), 1000);
+    string actualUsage = plans[0].Describe(1000, true);
+    Check(actualUsage.Contains("5-hour 86% (resets in 1h 26m)") && actualUsage.Contains("Weekly 21% (resets in 2d 8h 0m)"),
+        "durations identify buckets even when the response swaps them");
+    Check(plans.Count == 2 && plans[1].Label == "Personal" && !plans[1].Describe(1000, false).Contains('%'),
+        "inactive workspaces never borrow active limits");
+    var quotaHome = Path.Combine(root5, "quota-switch");
+    Fake.SignIn(quotaHome, quotaUser.Email!, quotaUser.UserId!, "work", "team");
+    string quotaFile = Path.Combine(quotaHome, SignIn.File);
+    var quotaAuth = JsonNode.Parse(File.ReadAllText(quotaFile))!;
+    quotaAuth["tokens"]!["account_id"] = "home";
+    File.WriteAllText(quotaFile, quotaAuth.ToJsonString());
+    var personalLogin = SignIn.Read(quotaHome)!;
+    Check(personalLogin.WorkspaceId == "home" && personalLogin.PlanName == null &&
+          personalLogin.Identity != quotaUser.Identity && UsageReader.Owner(personalLogin) == UsageReader.Owner(quotaUser),
+        "switching to personal overrides the original Team claim without changing the owner of the cache");
+    var homeSessions = sessionsJson.DeepClone();
+    homeSessions["sessions"]![0]!["selectedWorkspaceAccountId"] = "home";
+    var homeLimits = JsonNode.Parse("""{"accountId":"home","rateLimitsByLimitId":{"codex":{"planType":"plus","primary":{"windowDurationMins":300,"usedPercent":78},"secondary":{"windowDurationMins":10080,"usedPercent":13}}}}""")!;
+    var personalRows = UsageReader.Parse(personalLogin, homeSessions, homeLimits, plans, 1050);
+    Check(personalRows.Count == 2 && personalRows[0] is { Label: "Plus", Short.Used: 78, Week.Used: 13 } &&
+        personalRows[1] == plans[0], "Plus displays both limits and preserves the previous Team reading");
+    var backToTeam = UsageReader.Parse(quotaUser, sessionsJson, limitsJson, personalRows, 1100);
+    Check(backToTeam.Count == 2 && backToTeam[0].Label == "Team" && backToTeam[1] == personalRows[0],
+        "returning to Team keeps the personal limits separate");
+    try { UsageReader.Parse(personalLogin, sessionsJson, homeLimits, plans, 1000); Check(false, "late personal limits should be rejected"); }
+    catch (InvalidDataException) { Check(true, "a changed session selection during a Plus read is rejected"); }
+    quotaAuth["tokens"]!.AsObject().Remove("account_id");
+    File.WriteAllText(quotaFile, quotaAuth.ToJsonString());
+    Check(SignIn.Read(quotaHome) == quotaUser, "legacy sign-ins without a workspace selection use the original claim");
+    Check(!plans[0].Describe(6160, true).Contains("86%"), "expired quotas are not presented as current");
+    string later = plans[0].Describe(1060, false);
+    Check(later.Contains("1h 25m") && later.Contains("2d 7h 59m") && later.Contains("as of"),
+        "cached inactive limits count down on both clocks with no new server response");
+    Check(new QuotaWindow(86, 13000).Describe(1000).Contains("3h 20m") &&
+        new QuotaWindow(86, 13000).Describe(1060).Contains("3h 19m"),
+        "a minute elapses even when the profile stays closed");
+    var ringSettings = AppSettings.Load(Path.Combine(root5, "ring-settings.json"));
+    Check(!ringSettings.AvatarThemeRing, "profile-colored avatar rings are optional");
+    ringSettings.AvatarThemeRing = true;
+    ringSettings.SaveChecked();
+    Check(AppSettings.Load(Path.Combine(root5, "ring-settings.json")).AvatarThemeRing, "avatar ring preference persists");
+    limitsJson["accountId"] = "elsewhere";
+    try { UsageReader.Parse(quotaUser, sessionsJson, limitsJson, plans, 1000); Check(false, "wrong account must be rejected"); }
+    catch (InvalidDataException) { Check(true, "a workspace change during a read discards the result"); }
 
     Console.WriteLine("Reopening a chat in another profile");
     var resumeLayout = new Layout { Home = Path.Combine(root5, "resume") };
@@ -1430,6 +1792,12 @@ sealed class FakeChatGPT : IChatGPTControl
     public readonly Dictionary<string, int> Running = new(StringComparer.OrdinalIgnoreCase);
     public readonly List<(string CodexHome, string Data)> Launches = new();
     public readonly List<int> Raised = new();
+    public readonly List<(int, string, string?, Guid)> Navigation = new();
+    public bool NavigateLocal(int pid, string home, string? folder, Guid thread)
+    {
+        Navigation.Add((pid, home, folder, thread));
+        return true;
+    }
     public readonly HashSet<string> Stuck = new(StringComparer.OrdinalIgnoreCase);
     public bool FailToStart;
     int nextPid = 1000;
@@ -1451,7 +1819,8 @@ sealed class FakeChatGPT : IChatGPTControl
         return true;
     }
 
-    public void LaunchMain() => MainRunning = true;
+    public int MainLaunches;
+    public void LaunchMain() { MainLaunches++; MainRunning = true; }
 
     /// <summary>Whether the account's chats were linked to the main ChatGPT's when each copy started.</summary>
     public readonly List<bool> LinkedAtLaunch = new();
@@ -1463,7 +1832,8 @@ sealed class FakeChatGPT : IChatGPTControl
         if (!FailToStart && !Running.ContainsKey(dataFolder)) Running[dataFolder] = nextPid++;
     }
 
-    public void BringForward(int pid) => Raised.Add(pid);
+    public readonly HashSet<int> Hidden = new();
+    public bool BringForward(int pid) { if (Hidden.Contains(pid)) return false; Raised.Add(pid); return true; }
 }
 
 static class Fake

@@ -31,7 +31,7 @@ internal sealed class LiveSyncMonitor
     public bool Due(IEnumerable<string> homes, long now, bool activated = false)
     {
         if (now < nextProbe && !activated) return false;
-        if (now >= nextProbe) nextProbe = now + 4000;
+        if (now >= nextProbe) nextProbe = now + 2400;
         var hash = new HashCode();
         foreach (var home in homes)
         {
@@ -66,7 +66,16 @@ internal sealed class LiveSyncMonitor
                     if (!Files.IsInside(path, home)) continue;
                     if (!Add(ref hash, path) && SharedChats.OtherForm(path) is string other) Add(ref hash, other);
                 }
-                foreach (var row in Sqlite.ReadOnly(database, "SELECT id, updated_at_ms FROM projects ORDER BY id"))
+                string settings = Path.Combine(home, ".codex-global-state.sqlite");
+                if (File.Exists(settings) && new FileInfo(settings).LinkTarget == null)
+                    foreach (var row in Sqlite.ReadOnly(settings, "SELECT scope,key,value FROM settings WHERE key IN " +
+                        "('unified-sidebar-project-order-v1','flat-project-sidebar-preferences-v1','sidebar-expanded-thread-lists-v1') ORDER BY scope,key"))
+                        foreach (var value in row) hash.Add(value);
+                if (SharedChats.NewestDatabase(home, "thread_history") is string history && new FileInfo(history).LinkTarget == null)
+                    foreach (var row in Sqlite.ReadOnly(history, ChatSync.ProjectionQuery(history)))
+                        foreach (var value in row) hash.Add(value);
+                foreach (var row in Sqlite.ReadOnly(database, "SELECT p.id,p.name,p.position,r.path,r.position FROM projects p " +
+                    "LEFT JOIN project_roots r ON p.id=r.project_id ORDER BY p.id,r.position"))
                     foreach (var value in row) hash.Add(value);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -79,7 +88,7 @@ internal sealed class LiveSyncMonitor
         if (observed == current && now < nextSweep && !(activated && waiting)) return false;
         waiting = false;
         observed = current;
-        nextSweep = now + 90000;
+        nextSweep = now + 45000;
         return true;
     }
 
@@ -95,7 +104,7 @@ internal sealed class LiveSyncMonitor
     public void Retry(long now)
     {
         waiting = true;
-        nextSweep = Math.Min(nextSweep, now + 8000);
+        nextSweep = Math.Min(nextSweep, now + 6000);
     }
     public void Reset() { observed = null; nextProbe = 0; waiting = false; }
 }
