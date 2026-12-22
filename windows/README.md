@@ -77,8 +77,11 @@ create its database.
   the same name and roots into the local project. Cloud projects remain account-specific.
 - **Automatic history repair** checks the paginated turn and message indexes as well as the conversation files.
   The manager copies missing index rows from a compatible profile after verifying the file contents.
-  When Codex resumes a failed turn in a second file, the manager keeps both files and verifies the link,
-  byte offset and record count before switching profiles to the continuation. Conflicting histories stay separate.
+  When Codex retries a failed or interrupted turn in a second file, the manager keeps both files and verifies
+  the link, byte offset and record count before switching profiles to the continuation. If a previous turn
+  lacks an end event after an interruption, a later completed turn can still sync once the native index confirms
+  the turn IDs, positions and statuses. The manager leaves the interrupted turn's status unchanged.
+  Conflicting histories stay separate.
 - **Renaming a chat** updates its local name, the name index (`session_index.jsonl`) and the sidebar.
   A new message isn't needed. If multiple profiles rename the same chat between syncs, only one name wins.
 - **A chat continued in one window** reaches the others on sync. The app appends complete lines to their copy

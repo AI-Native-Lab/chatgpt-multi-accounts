@@ -1349,6 +1349,97 @@ try
     Check(Repair().Deferred > 0 && ((string)Get(replica, tid)![0]!).EndsWith(rollout),
         "a successful independent branch is never replaced by a continuation");
 
+    Console.WriteLine("Resuming after an interrupted retry and a missing end event");
+    {
+        var suspendLayout = new Layout { Home = Path.Combine(root5, "suspended") };
+        string sender = Path.Combine(suspendLayout.Home, "sender"), recipientHome = Path.Combine(suspendLayout.Home, "receiver");
+        static string Lifecycle(string type, string turn) =>
+            JsonSerializer.Serialize(new { type = "event_msg", payload = new { type, turn_id = turn, reason = "interrupted" } }) + "\n";
+        string retryBase = ancestor + Lifecycle("task_started", "cancelled") + Response("user", "compare logs") +
+            Lifecycle("turn_aborted", "cancelled");
+        string head = segment[..(segment.IndexOf('\n') + 1)];
+        string retry = head + Lifecycle("task_started", "retry") + Response("user", "compare logs") +
+            Lifecycle("task_complete", "retry");
+        string gap = retry + Lifecycle("task_started", "stale") + Response("user", "next step");
+        string resumedBody = gap + Lifecycle("task_started", "recovered") + Response("assistant", "finished") +
+            Lifecycle("task_complete", "recovered");
+        static int BytesOf(string value) => Encoding.UTF8.GetByteCount(value);
+        foreach (string home in new[] { sender, recipientHome })
+        {
+            Directory.CreateDirectory(home);
+            Db(home);
+            Sqlite.Execute(Database(home), "ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';");
+            Put(home, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+            Put(home, rollout, retryBase);
+            Row(home, tid, home == sender ? continuation : rollout, 1000);
+            Sqlite.Execute(HistoryFile(home),
+                "CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER);" +
+                "CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,rollout_ordinal INTEGER,rollout_byte_offset INTEGER," +
+                "rollout_end_ordinal INTEGER,rollout_end_byte_offset INTEGER,PRIMARY KEY(thread_id,turn_id));" +
+                "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,PRIMARY KEY(thread_id,item_id));" +
+                "CREATE TABLE thread_realtime_items(thread_id TEXT,item_id TEXT,PRIMARY KEY(thread_id,item_id));");
+        }
+        Put(sender, continuation, resumedBody);
+        string busyHome = Path.Combine(suspendLayout.Home, "busy");
+        Directory.CreateDirectory(busyHome);
+        Db(busyHome);
+        Sqlite.Execute(Database(busyHome), "ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';");
+        Put(busyHome, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+        Put(busyHome, rollout, retryBase);
+        Row(busyHome, tid, rollout, 1000);
+        File.Copy(HistoryFile(recipientHome), HistoryFile(busyHome));
+        ChatSync.Report RecoverRetry(bool withBusyMain = false)
+        {
+            var profiles = new List<ChatSync.Window>();
+            if (withBusyMain) profiles.Add(new("main", "busy", busyHome, false));
+            profiles.Add(new("sender", "sender", sender, false));
+            profiles.Add(new("other", "receiver", recipientHome, false));
+            return ChatSync.Run(suspendLayout, profiles, options: liveOptions);
+        }
+        bool WaitingForProof() => RecoverRetry().Deferred > 0 && !File.Exists(Path.Combine(recipientHome, continuation)) &&
+            ((string)Get(recipientHome, tid)![0]!).EndsWith(rollout);
+        Check(WaitingForProof(), "a second start without an index is insufficient to replace a chat");
+        Sqlite.Execute(HistoryFile(sender),
+            $"INSERT INTO thread_history_projection_state VALUES('{suffix}',{BytesOf(resumedBody)},13);" +
+            $"INSERT INTO thread_turns VALUES('{suffix}','retry','completed',4,{BytesOf(head)},6,{BytesOf(retry)})," +
+            $"('{suffix}','stale','inProgress',7,{BytesOf(retry) + 1},NULL,NULL)," +
+            $"('{suffix}','recovered','completed',9,{BytesOf(gap)},11,{BytesOf(resumedBody)});" +
+            $"INSERT INTO thread_items VALUES('{suffix}','finished');");
+        Check(WaitingForProof(), "a projection past the last line blocks reconnection");
+        Sqlite.Execute(HistoryFile(sender), "UPDATE thread_history_projection_state SET next_rollout_ordinal=12");
+        Check(WaitingForProof(), "wrong byte offset for the interrupted turn is rejected");
+        Sqlite.Execute(HistoryFile(sender), "UPDATE thread_turns SET rollout_byte_offset=rollout_byte_offset-1 WHERE turn_id='stale'");
+        Put(sender, continuation, resumedBody + Lifecycle("task_started", "still-active"));
+        Check(WaitingForProof(), "the newest task must have ended before switching files");
+        Put(sender, continuation, resumedBody);
+        foreach (string home in new[] { sender, recipientHome })
+            Put(home, rollout, retryBase.Replace(Lifecycle("turn_aborted", "cancelled"), Lifecycle("turn_aborted", "different")));
+        Check(WaitingForProof(), "an abort must match the preceding turn ID");
+        foreach (string home in new[] { sender, recipientHome }) Put(home, rollout, retryBase);
+        using (LockFile(LockPath(recipientHome, tid)))
+            Check(WaitingForProof(), "the receiver's writer lock also protects an interrupted retry");
+        using (LockFile(LockPath(sender, tid)))
+        using (LockFile(LockPath(busyHome, tid)))
+        using (new FileStream(Path.Combine(busyHome, rollout), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            Check(RecoverRetry(withBusyMain: true).Histories == 1 && Text(Path.Combine(recipientHome, continuation)) == resumedBody &&
+                ((string)Get(recipientHome, tid)![0]!).EndsWith(continuation) && Text(Path.Combine(recipientHome, rollout)) == retryBase &&
+                Sqlite.ReadOnly(HistoryFile(recipientHome), "SELECT * FROM thread_turns WHERE status='inProgress'").Count == 1,
+                "the verified retry and later replies arrive without modifying the original or inventing a completion");
+            Check(!File.Exists(Path.Combine(busyHome, continuation)), "a busy main profile does not block the other receivers");
+            using var heldParent = new FileStream(Path.Combine(sender, rollout), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            Sqlite.Execute(HistoryFile(recipientHome), $"DELETE FROM thread_items WHERE thread_id='{suffix}'");
+            var stillBusy = RecoverRetry(withBusyMain: true);
+            Check(stillBusy.Deferred > 0 && stillBusy.Histories == 1 &&
+                !stillBusy.Notes.Any(n => n.Contains("Couldn't verify a local continuation")) &&
+                !File.Exists(Path.Combine(busyHome, continuation)),
+                "waiting for a locked receiver skips ancestor verification while already switched replicas still repair");
+        }
+        Check(RecoverRetry(withBusyMain: true).Histories == 1 && Text(Path.Combine(busyHome, continuation)) == resumedBody,
+            "a newly available receiver catches up after releasing the old file");
+        Check(RecoverRetry().Histories == 0, "recovery after suspension is idempotent");
+    }
+
     Console.WriteLine("Committed messages during a live paginated turn");
     foreach (var w in pair)
         Sqlite.Execute(HistoryFile(w.Home),

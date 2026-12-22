@@ -48,15 +48,20 @@ public static partial class ChatSync
             return coordination == null ? null : TryLock(Path.Combine(dir, id + ".lock"), true);
         }
 
+        public static bool Busy(Window window, string id)
+        {
+            if (!File.Exists(Path.Combine(window.Home, LockDirectory, id + ".lock"))) return false;
+            using var probe = Acquire(window, id);
+            return probe == null;
+        }
+
         // A loaded source can stay locked long after the last reply. Full publication
         // requires a complete turn. Indexed partial turns use a separate bounded path.
         public static bool Ready(Window source, Chat chat, string path)
         {
             if (source.Closed) return true;
             if (!Supported(source)) return false;
-            if (!File.Exists(Path.Combine(source.Home, LockDirectory, chat.Id + ".lock"))) return true;
-            using var probe = Acquire(source, chat.Id);
-            if (probe != null) return true;
+            if (!Busy(source, chat.Id)) return true;
             if (!SharedChats.IsPlainChat(path)) return false;
             try
             {

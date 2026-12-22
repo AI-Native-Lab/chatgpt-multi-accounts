@@ -6,7 +6,7 @@ namespace ChatGPTMultiAccounts.Core;
 
 public static partial class ChatSync
 {
-    // Codex can resume a paginated conversation in a new rollout after a failed turn.
+    // Codex can resume a paginated conversation in a new rollout after a failed or interrupted turn.
     // The new file is a continuation, not a standalone history or a conflicting branch.
     sealed record SegmentBase(long Offset, long Ordinal, long HeaderLength);
 
@@ -61,16 +61,33 @@ public static partial class ChatSync
                             && !owner.Chats.Values.Any(c => c.Id != id && c.File == file)) originals.Add((owner, file));
                 }
                 if (originals.Count == 0) { report.Deferred++; continue; }
-                var origin = originals.OrderByDescending(x => Size(x.File)).First();
-                bool switching = group.Count() != segments.Count || segments.Count < data.Count ||
-                    group.Any(x => !originals.Any(o => o.Owner == x.Owner));
+                // A receiver may still have the old rollout open for writing. Prefer
+                // the continuation's own sealed parent on ties, regardless of account
+                // order. A longer independent branch must still pass CheckAncestor.
+                var origin = originals.OrderByDescending(x => Size(x.File))
+                    .ThenByDescending(x => x.Owner == latest.Owner).First();
+                bool missing = group.Count() != data.Count || group.Any(x => !originals.Any(o => o.Owner == x.Owner));
+                var waiting = group.Where(x => !x.Chat.Segment).ToList();
+                // A loaded chat can stay locked for hours. Don't rescan every byte of
+                // every ancestor when none of the remaining receivers can switch.
+                // Exclude them for this pass even if the lock is released mid-sync;
+                // the next pass must verify the files before changing their paths.
+                if (!missing && waiting.Count > 0 && waiting.All(x => x.Owner.Window.Live && Live.Busy(x.Owner.Window, id)))
+                {
+                    foreach (var item in waiting) item.Chat.Segment = true;
+                    report.Deferred += waiting.Count;
+                    waiting.Clear();
+                }
+                bool switching = missing || waiting.Count > 0;
                 if (switching)
                 {
                     using var prior = new FileStream(origin.File, FileMode.Open, FileAccess.Read, FileShare.Read);
                     using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     input.Position = link.HeaderLength - 1;
-                    if (!IsPlainChat(path) || prior.Length < link.Offset || !CheckAncestor(prior, id, link) ||
-                        input.ReadByte() != '\n' || !CompleteContinuation(input) || originals.Any(o => o != origin &&
+                    if (!IsPlainChat(path) || prior.Length < link.Offset || !CheckAncestor(prior, id, link, out var interrupted) ||
+                        input.ReadByte() != '\n' || !CompleteContinuation(input, link, latest.Owner.Window.Home, key, interrupted) ||
+                        (interrupted && origin.Owner != latest.Owner) ||
+                        originals.Any(o => o != origin &&
                         CompareContent(origin.File, o.File).Result is not (Comparison.Same or Comparison.SourceHasMore)))
                     {
                         report.Deferred++;
@@ -110,8 +127,13 @@ public static partial class ChatSync
         return true;
     }
 
-    static bool CheckAncestor(FileStream stream, string id, SegmentBase link)
+    static string? TurnId(JsonElement payload) =>
+        payload.TryGetProperty("turn_id", out var value) ? value.GetString() : null;
+
+    static bool CheckAncestor(FileStream stream, string id, SegmentBase link, out bool interrupted)
     {
+        interrupted = false;
+        string? started = null;
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true), false, 65536, true);
         long offset = 0, ordinal = 0;
         bool boundary = false, inFailedTurn = false;
@@ -135,9 +157,18 @@ public static partial class ChatSync
                     var p = root.GetProperty("payload");
                     switch (p.GetProperty("type").GetString())
                     {
-                        case "task_started" when !inFailedTurn: inFailedTurn = true; break;
+                        case "task_started" when !inFailedTurn:
+                            started = TurnId(p);
+                            inFailedTurn = true;
+                            break;
+                        case "turn_aborted" when inFailedTurn:
+                            if (string.IsNullOrEmpty(started) || started != TurnId(p) ||
+                                !p.TryGetProperty("reason", out var reason) || reason.GetString() != "interrupted") return false;
+                            interrupted = true;
+                            inFailedTurn = false;
+                            break;
                         case "task_complete" when inFailedTurn:
-                            if (!p.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null) return false;
+                            if (started != TurnId(p) || !p.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null) return false;
                             inFailedTurn = false;
                             break;
                         case "thread_settings_applied" when p.GetProperty("thread_id").GetString() == id: break;
@@ -154,31 +185,70 @@ public static partial class ChatSync
         return boundary && !inFailedTurn && offset == stream.Length;
     }
 
-    static bool CompleteContinuation(FileStream input)
+    sealed record SegmentTurn(string? Id, long Ordinal, long Offset, string Status = "inProgress",
+        long? EndOrdinal = null, long? EndOffset = null);
+
+    // Suspension or a process exit can leave a turn without its end event. A
+    // subsequent start alone is not proof of recovery. Require the physical
+    // session's native index to agree with every turn and the entire file.
+    static bool IndexedContinuation(string home, string key, long length, long ordinal, List<SegmentTurn> turns)
     {
-        long offset = input.Position;
+        if (NewestDatabase(home, "thread_history") is not string file || new FileInfo(file).LinkTarget != null) return false;
+        var rows = Sqlite.ReadOnly(file,
+            "SELECT t.turn_id,t.rollout_ordinal,t.rollout_byte_offset,t.status,t.rollout_end_ordinal,t.rollout_end_byte_offset " +
+            $"FROM thread_turns t JOIN {Projection} p ON p.thread_id=t.thread_id WHERE t.thread_id={Sqlite.Quote(key)} " +
+            $"AND p.next_rollout_byte_offset={length} AND p.next_rollout_ordinal={ordinal} ORDER BY t.rollout_ordinal");
+        if (rows.Count != turns.Count) return false;
+        for (int i = 0; i < turns.Count; i++)
+        {
+            var t = turns[i];
+            if (string.IsNullOrEmpty(t.Id) || !rows[i].SequenceEqual(new object?[]
+                { t.Id, t.Ordinal, t.Offset, t.Status, t.EndOrdinal, t.EndOffset })) return false;
+        }
+        return true;
+    }
+
+    static bool CompleteContinuation(FileStream input, SegmentBase link, string home, string key, bool requireIndex)
+    {
+        long offset = input.Position, ordinal = link.Ordinal; // First record after the header is base + 1.
+        var turns = new List<SegmentTurn>();
         using var reader = new StreamReader(input, new UTF8Encoding(false, true), false, 65536, true);
         bool inTurn = false, complete = false;
         while (reader.ReadLine() is string line)
         {
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
+            long start = offset;
+            ordinal++;
             offset += Encoding.UTF8.GetByteCount(line) + 1L;
             string? type = root.GetProperty("type").GetString();
             if (type == "session_meta") return false;
             if (type == "event_msg")
             {
-                switch (root.GetProperty("payload").GetProperty("type").GetString())
+                var p = root.GetProperty("payload");
+                switch (p.GetProperty("type").GetString())
                 {
-                    case "task_started" when !inTurn: inTurn = true; break;
-                    case "task_complete" or "turn_aborted" when inTurn: inTurn = false; complete = true; break;
+                    case "task_started":
+                        if (inTurn) requireIndex = true;
+                        turns.Add(new(TurnId(p), ordinal, start));
+                        inTurn = true;
+                        break;
+                    case "task_complete" or "turn_aborted" when inTurn:
+                        if (turns[^1].Id != TurnId(p)) return false;
+                        string status = p.GetProperty("type").GetString() == "turn_aborted" ? "interrupted" :
+                            p.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null ? "failed" : "completed";
+                        turns[^1] = turns[^1] with { Status = status, EndOrdinal = ordinal, EndOffset = offset };
+                        inTurn = false;
+                        complete = true;
+                        break;
                     case "thread_settings_applied" or "thread_name_updated" or "token_count" or "item_completed": break;
-                    case "task_started" or "task_complete" or "turn_aborted" or "thread_rolled_back": return false;
+                    case "task_complete" or "turn_aborted" or "thread_rolled_back": return false;
                     default: if (!inTurn) return false; break;
                 }
             }
             else if (!inTurn) return false;
         }
-        return complete && !inTurn && offset == input.Length;
+        return complete && !inTurn && offset == input.Length &&
+            (!requireIndex || IndexedContinuation(home, key, offset, ordinal + 1, turns));
     }
 }
