@@ -76,6 +76,77 @@ Nothing else in those files changes, and nothing changes at all if the main Chat
 
 ChatGPT creates Unix sockets inside both folders; the longest is `<CODEX_HOME>/app-server-control/app-server-control.sock`. macOS allows 103 bytes for a socket path, so each account lives in `~/.chatgpt-multi-accounts/<id>`, with `<id>` six lowercase letters and digits. The app refuses to add an account whose folders would be too long and says so; `CMA_HOME` moves the accounts elsewhere.
 
+## Sharing local Codex chats (Windows)
+
+An option in Settings. Each copy of ChatGPT 26.1215 shows only the chats in its own database (`state_5.sqlite`, table
+`threads`, with each chat file's full path). Each window keeps its own chat files. The manager copies missing chats
+and projects, points database rows at local files and appends completed history where the prefixes match.
+
+In 0.1.1 the serial background queue checks committed thread fields, rollout sizes, modification times and
+the name index about every four seconds. It coalesces writes, retries busy conversations and periodically
+performs a full scan. **Sync Now** requests an immediate pass. Profiles are also refreshed at startup and on exit
+of a ChatGPT process. The manager can run in the notification area.
+
+For running windows the manager takes committed snapshots and database backups with the SQLite online backup
+API. It coordinates with [Codex thread writers](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/writer_lock.rs)
+using nonblocking locks under `thread-writer-locks`. A busy destination waits. A loaded source can publish a
+completed turn. Inside the SQLite transaction the manager checks the expected row before committing the change.
+The live name index is appended under its own lock. ChatGPT controls when its visible view reloads.
+
+The manager checks all profiles for repeated imports before copying conversations. It reads
+`external_agent_session_imports.json` to link different thread IDs to the same source, including sessions with
+no first message in the database. For older imports without that record it checks the working directory and
+first message. It reads plain and compressed histories, comparing user and assistant messages in order.
+
+The longest matching continuation wins, with ties resolved by creation time and then ID. A shorter history must
+contain both sides of the conversation and match the start of the longer history. Forks, divergent histories and
+archived copies stay separate. Only after verifying the replacement in the receiving profile does the manager
+remove the extra thread row and move the file to backups. ChatGPT manages its own import history. A new
+import can briefly reappear until the next sync.
+
+ChatGPT can leave removed IDs in the sidebar and skip imports that have an empty first message. The manager
+backs up the separate SQLite catalog in `sqlite/codex.db` before updating the local host's rows in
+`local_thread_catalog`. A transaction adds missing active chats with valid files and removes obsolete
+IDs for verified replacements. A change to a thread name or its entry in `session_index.jsonl` updates
+the database and sidebar even without a new message. The manager compares fingerprints between runs,
+preferring the latest dated index entry at first sync. Other hosts and unrelated rows stay unchanged.
+
+ChatGPT's indexed history query can skip a chat with an empty `threads.preview`. For an active top-level
+import verified against the import index, the manager can fill an empty preview from its existing title.
+The original messages, `first_user_message` and any nonempty preview stay intact.
+
+The manager updates the catalog's activity and recency times in seconds and uses each profile's local
+project IDs. It advances the local observation sequence and, where supported, the catalog revision in
+the same transaction. For live copies the next native scan can confirm the published title even when
+two replies have the same timestamp. Unchanged passes leave the revision alone. ChatGPT 26.1215 requests
+a catalog scan when its window regains focus. That scan can refresh chat summaries, but only ChatGPT
+can reload a transcript held in memory. The manager never changes focus or forces a window reload.
+
+With live sharing enabled, the manager samples the foreground process ID and checks it against its
+known ChatGPT profiles. Entering one of those windows requests an early check on the serial sync queue.
+The foreground profile gets updates first. The order used to choose the source of a change stays the same.
+An idle switch requires no writes. A pending writer lock gets an early retry even if no files changed.
+
+Resuming a local chat may append a profile-specific `thread_settings_applied` event. For two plain
+rollouts with the same session ID, a second comparison can skip these events when the ordinary byte
+comparison fails. It accepts only a matching history followed by complete turns at a turn boundary.
+If the receiving file has a newer timestamp, it must end in a settings record and keeps its timestamp.
+The existing receiving file stays intact up to its original length. Restore and deletion checks still
+require byte-for-byte matches.
+
+Two opt-in settings extend sharing. Archiving moves the rollout between the dated sessions folder and
+`archived_sessions`, updates the local path and archive fields, and reconciles the sidebar. Deletion sync
+starts with a baseline for each profile. Missing databases, missing files alone, an empty multi-chat
+profile after a reset, and old deletions do not signal a deletion. A live deletion needs a second observation
+at least four seconds later, a released writer lock, a check of both rollout directories and a final row check.
+Each replica removed by the manager has its own recovery copy and thread row. Disabling an option uses the journal
+to undo propagated changes where possible. The original user deletion may be permanent. When both options are enabled,
+the manager also propagates pins, project assignments and section order using local project and section IDs.
+
+Some development builds shared the main profile's chat folders through directory junctions.
+Users of those builds can [migrate back to separate folders](../windows/README.md#migrating-from-shared-folders)
+and use **Clean Up After Sharing** to remove leftover copies.
+
 ## Files
 
 ```
@@ -86,13 +157,23 @@ ChatGPT creates Unix sockets inside both folders; the longest is `<CODEX_HOME>/a
   activity.log         one line per change
   .lock                held while the app or the command changes something, so they never do so at once
   .guard.lock          held by the command's browser-extension guard; .guard-until is its deadline
+  sharing/             Windows only, after sharing chats was used: backups, what each window had, chats set aside
+    sync/<id>.json      known threads, replacement IDs, projects, removals and reported conflicts
+    sync/messages.json  file paths, sizes, modification times and message hashes for duplicate checks
+    changes.json        name and placement fingerprints, pending changes and per-profile recovery records
+    backups/<id>/       last five database backups and copies of changed configuration files
+      duplicates/       original files of repeated imports, under their relative sessions paths
+      replaced/         compressed files saved when a chat continues in another window
+      deleted/          retained rollouts and thread rows for deletion recovery
 ```
 
 An account without a `name` is shown by its email. Removing an account moves its folder to the Trash.
 
 ## What this app never does
 
-- quit, restart or change the main ChatGPT, or write to `~/.codex` or `~/Library/Application Support/Codex`;
+- quit, restart or change the main ChatGPT, or write to `~/.codex` or `~/Library/Application Support/Codex` (the one
+  exception is sharing local Codex chats on Windows, which writes there only while the main ChatGPT isn't running, and
+  cleaning up after the old way of sharing);
 - copy, move or read the value of a token;
 - send anything over the network;
 - force-quit a process.

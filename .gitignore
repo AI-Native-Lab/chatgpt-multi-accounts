@@ -10,3 +10,4 @@ __pycache__/
 windows/**/bin/
 windows/**/obj/
 windows/dist/
+codex-inspect*.txt

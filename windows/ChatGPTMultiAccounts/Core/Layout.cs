@@ -3,7 +3,7 @@ namespace ChatGPTMultiAccounts.Core;
 /// <summary>Where ChatGPT and the accounts live on disk.
 ///
 /// The main ChatGPT keeps its sign-in, chats and settings in <c>%USERPROFILE%\.codex</c> and its window data in
-/// <c>%APPDATA%\Codex</c>. This tool never changes either. Each extra account gets its own pair of folders under
+/// <c>%APPDATA%\Codex</c>. Sharing chats can update the main profile while closed. Each extra account gets its own pair of folders under
 /// <c>&lt;home&gt;\&lt;id&gt;\</c>, and its own copy of ChatGPT runs on them:
 /// <code>
 ///   &lt;home&gt;\&lt;id&gt;\codex   the account's CODEX_HOME: sign-in (auth.json), chats, settings
@@ -31,6 +31,9 @@ public sealed class Layout
     public string LogFile => Path.Combine(Home, "activity.log");
     public string SettingsFile => Path.Combine(Home, "settings.json");
     public string LockFile => Path.Combine(Home, ".lock");
+    /// <summary>What sharing chats between accounts keeps: the projects last shared, backups, and chats that differed
+    /// (see <see cref="SharedChats"/>). Only made once sharing is turned on.</summary>
+    public string SharingFolder => Path.Combine(Home, "sharing");
 
     /// <summary>An account's folder, holding its <c>codex</c> and <c>data</c> folders.</summary>
     public string Folder(Account account) => Path.Combine(Home, account.Id);
