@@ -28,7 +28,8 @@ internal sealed record PlanUsage(string Workspace, string Label, QuotaWindow? Sh
         if (Short != null) fields.Add("5-hour " + Short.Describe(now));
         if (Week != null) fields.Add("Weekly " + Week.Describe(now));
         if (Short == null && Week == null) fields.Add(active ? "Limits unavailable" : "Switch workspace to load limits");
-        else if (!active || now - Checked > 600)
+        // A workspace listed before its first reading has no timestamp.
+        if (Checked > 0 && Checked <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
             fields.Add("as of " + DateTimeOffset.FromUnixTimeSeconds(Checked).ToLocalTime().ToString("dd MMM HH:mm"));
         return string.Join("  •  ", fields);
     }

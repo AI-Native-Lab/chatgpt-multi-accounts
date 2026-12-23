@@ -34,8 +34,9 @@ screen height. Longer lists scroll. You can still resize the window manually.
 
 ### Plans and usage
 
-Each account card shows its local disk usage once for the whole profile. Below the account name the manager
-lists the workspaces reported by the active ChatGPT sign-in. The 5-hour and weekly figures show percentages
+Each signed-in account card lists the workspaces reported by ChatGPT. A separate **Profile** line
+below the plans shows total local disk usage, even for a single workspace. Each plan with a reading
+shows its last check in local time next to **as of**. The 5-hour and weekly figures show percentages
 remaining and the time until reset. Both countdowns update every minute even for closed accounts,
 using the last known reset times. When a timer reaches zero the card waits for a new limit reading.
 Exact token balances are unavailable.
@@ -157,6 +158,20 @@ running profile through the ChatGPT launcher. It verifies the profile and checks
 local chat first. Generic test alerts and events without a conversation ID only raise the window.
 Closing the account also dismisses its alerts. To test activation without sending a message,
 open an extra account and choose **Test account alert** in its menu.
+
+If ChatGPT finishes a local task without requesting a desktop banner, the manager checks
+the running profile's recent Codex execution records and its completed turn index. The thread
+and turn IDs must match. A synchronized copy of the conversation alone cannot trigger an alert.
+The manager waits briefly for the normal banner and suppresses duplicates. This also covers
+resumed conversations stored in a second file. These alerts can appear while ChatGPT is in
+the foreground. Disable **Show clickable account alerts** to stop the checks and banners.
+
+For cloud conversations the manager looks for a completed explicit update in the issuing
+window's desktop log and a recent matching entry in that profile's ChatGPT catalog. This
+works even with a hidden window. History reloads and updates for ongoing tasks are ignored.
+These banners can show a conversation title and raise the issuing window. They don't
+include cloud message text or navigate to another conversation. If the desktop app omits
+the update or the catalog entry, the manager cannot confirm the reply.
 
 To avoid opening an extra default ChatGPT window from a Windows banner, keep account alerts enabled
 and turn off **ChatGPT** under **Windows Settings → System → Notifications**. Leave notifications

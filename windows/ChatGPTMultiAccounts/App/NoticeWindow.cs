@@ -47,6 +47,20 @@ internal sealed class NoticeWindow : Form
         return a > 0.18 ? Color.Black : Color.White;
     }
 
+    // Label.AutoEllipsis also opens a tooltip with the full text on hover.
+    // Draw the ellipsis inside the banner without creating that popup.
+    sealed class BannerLabel : Label
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var layout = TextAlign == ContentAlignment.TopLeft
+                ? TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl
+                : TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+                layout | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
     public NoticeWindow(int pid, string account, AlertContent content, Action focus, Action dismissAll, bool test)
     {
         Text = test ? "Test account alert" : "ChatGPT Multi-Accounts";
@@ -77,9 +91,9 @@ internal sealed class NoticeWindow : Form
 
         void LabelAt(string text, Font font, Rectangle rect, bool wrap = false)
         {
-            var label = new Label
+            var label = new BannerLabel
             {
-                Text = text, AutoEllipsis = true, Font = font, Bounds = rect, UseMnemonic = false,
+                Text = text, Font = font, Bounds = rect, UseMnemonic = false,
                 TextAlign = wrap ? ContentAlignment.TopLeft : ContentAlignment.MiddleLeft
             };
             label.Click += Open;

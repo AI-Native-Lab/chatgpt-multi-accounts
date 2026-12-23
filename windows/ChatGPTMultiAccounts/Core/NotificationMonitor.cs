@@ -9,6 +9,7 @@ internal sealed record DesktopNotice(int Pid, string? Kind, DateTimeOffset Time)
 {
     internal string? Thread { get; init; }
     internal string? Turn { get; init; }
+    internal string? CloudTitle { get; init; }
 }
 
 // A Windows toast can activate a different browser process from its sender.
@@ -33,6 +34,7 @@ internal sealed class NotificationMonitor
     readonly Dictionary<string, DateTimeOffset> seen = new();
     readonly Dictionary<string, (int Pid, DateTimeOffset Time)> origins = new();
     readonly DateTimeOffset started;
+    readonly CloudCompletionMonitor cloud;
     readonly string[] roots;
     readonly Dictionary<string, int> paths = new();
     DateTimeOffset refresh, lastOpen;
@@ -60,6 +62,7 @@ internal sealed class NotificationMonitor
     public NotificationMonitor(DateTimeOffset started, params string[] roots)
     {
         this.started = started;
+        cloud = new(started);
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         this.roots = roots.Length > 0 ? roots :
         [
@@ -69,7 +72,8 @@ internal sealed class NotificationMonitor
     }
 
     public List<DesktopNotice> Read(HashSet<int> pids, DateTimeOffset now,
-        IReadOnlyDictionary<int, DateTimeOffset>? processStarts = null)
+        IReadOnlyDictionary<int, DateTimeOffset>? processStarts = null,
+        IReadOnlyDictionary<int, string>? homes = null, bool previews = false)
     {
         var entries = new List<(DesktopNotice Notice, string Key)>();
         var notices = new List<DesktopNotice>();
@@ -116,7 +120,9 @@ internal sealed class NotificationMonitor
                 offsets[path] = start + end;
                 foreach (string raw in Encoding.UTF8.GetString(bytes, 0, end).Split('\n').Skip(start > offset ? 1 : 0))
                 {
-                    if (raw.Length > 4096 || !raw.Contains("[desktop-notifications] ", StringComparison.Ordinal)) continue;
+                    if (raw.Length > 4096) continue;
+                    if (homes != null && homes.ContainsKey(pid)) cloud.Observe(raw, pid, now);
+                    if (!raw.Contains("[desktop-notifications] ", StringComparison.Ordinal)) continue;
                     string line = raw.TrimEnd('\r');
                     bool hasRequest = permissions.Remove(path, out var request);
                     if (PermissionThread.Match(line) is { Success: true } pending &&
@@ -174,6 +180,7 @@ internal sealed class NotificationMonitor
             // With a rotated log the native callback is the only explicit evidence available.
             notices.Add(notice with { Pid = pid });
         }
+        cloud.Collect(notices, homes, processStarts, now, previews);
         return notices;
     }
 }

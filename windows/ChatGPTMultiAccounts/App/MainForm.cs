@@ -22,12 +22,31 @@ sealed class MainForm : Form
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     readonly System.Windows.Forms.Timer sizeTimer = new() { Interval = 600_000 };
     readonly ToolTip tips = new();
-    sealed class BufferedList : FlowLayoutPanel { public BufferedList() { DoubleBuffered = true; } }
+    sealed class BufferedList : FlowLayoutPanel
+    {
+        public BufferedList() { DoubleBuffered = true; }
+        public bool RestoringFocus { get; set; }
+        protected override Point ScrollToControl(Control activeControl) =>
+            RestoringFocus ? AutoScrollPosition : base.ScrollToControl(activeControl);
+    }
     bool quitting;
     bool fitOnOpen = true;
     int startingHeight;
     int lastFitCount = -1;
     int lastSizeCount = -1;
+
+    // DoubleBuffered protects a control's own paint, but the labels, panels and
+    // buttons have separate window handles. Present their paints together.
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            const int WS_EX_COMPOSITED = 0x02000000;
+            var parameters = base.CreateParams;
+            parameters.ExStyle |= WS_EX_COMPOSITED;
+            return parameters;
+        }
+    }
 
     public MainForm(AppModel model, bool startHidden, bool live = true)
     {
@@ -141,9 +160,9 @@ sealed class MainForm : Form
         headline.Text = model.Headline;
         subheadline.Text = model.Subheadline;
         closeAllButton.Visible = model.Snapshot?.OpenAccounts.Count > 0;
-        closeAllButton.Enabled = idle;
+        closeAllButton.Enabled = idle && !model.OpeningWindows;
         openAllButton.Enabled = idle && model.CanOpenAll;
-        addButton.Enabled = idle && model.Installed;
+        addButton.Enabled = model.CanAdd;
         string tip = Truncate(model.Busy ?? model.Headline, 63);
         if (tray.Text != tip) tray.Text = tip;
         footer.Text = model.Busy ?? (model.Settings.SyncCodexChats ? model.Manager.SyncStatus : null) ?? Help;
@@ -172,10 +191,12 @@ sealed class MainForm : Form
             }
             if (item.Panel is Card card)
             {
-                card.SetThemeRing(model.AvatarColor(id.StartsWith("account/") ? id[8..] : id));
-                layoutChanged |= card.UpdateDetails(details!, idle);
+                string profile = id.StartsWith("account/") ? id[8..] : id;
+                card.SetThemeRing(model.AvatarColor(profile));
+                bool pending = model.IsOpening(profile);
+                layoutChanged |= card.UpdateDetails(details!, idle && !pending, pending);
             }
-            else if (item.Panel != footer) item.Panel.Enabled = idle;
+            else if (item.Panel != footer) item.Panel.Enabled = id == "empty" ? model.CanAdd : idle;
             pos++;
         }
         try
@@ -213,11 +234,11 @@ sealed class MainForm : Form
 
     string Details(string id, SignIn? login, bool includeLabel, bool open)
     {
-        string disk = model.Sizes.TryGetValue(id, out long size) ? Files.FormatSize(size) + " on disk" : "";
         if (login == null) return open ? "Sign in with your other account in its ChatGPT window" : "Signed out";
         string text = model.PlanText(id, login);
         if (includeLabel && id != "main") text = login.Label + Environment.NewLine + text;
-        if (disk.Length > 0) text += text.Contains('\n') ? Environment.NewLine + "Profile  •  " + disk : "  •  " + disk;
+        if (model.Sizes.TryGetValue(id, out long size))
+            text += Environment.NewLine + "Profile  •  " + Files.FormatSize(size) + " on disk";
         return text;
     }
 
@@ -290,11 +311,27 @@ sealed class MainForm : Form
 
     int ListWidth() => Math.Max(300, list.Width - list.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 2);
 
+    // Windows reports the size of the minimized icon as a resize. Keep the
+    // header and cards at their last usable width until the window returns.
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        if (WindowState != FormWindowState.Minimized) base.OnLayout(e);
+    }
+
     protected override void OnResize(EventArgs e)
     {
+        if (list != null && WindowState == FormWindowState.Minimized) list.RestoringFocus = true;
         base.OnResize(e);
-        if (list == null) return;
+        if (list == null || WindowState == FormWindowState.Minimized) return;
         ResizeList();
+        if (list.RestoringFocus && IsHandleCreated) BeginInvoke(ResumeFocusScrolling);
+    }
+
+    // Both activation and the following layout focus the previous button.
+    // Wait until both finish before allowing keyboard focus to scroll the list.
+    void ResumeFocusScrolling()
+    {
+        if (WindowState != FormWindowState.Minimized) list.RestoringFocus = false;
     }
 
     void ResizeList()
@@ -311,15 +348,14 @@ sealed class MainForm : Form
 
     public void ShowWindow()
     {
-        bool reopening = !Visible;
-        Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        if (reopening)
+        if (!Visible)
         {
+            list.RestoringFocus = true;
             fitOnOpen = true;
-            lastSizeCount = -1;
             FitOpeningHeight();
-            list.AutoScrollPosition = Point.Empty;
+            Show();
+            BeginInvoke(ResumeFocusScrolling);
         }
         Activate();
         model.Refresh();
@@ -369,24 +405,24 @@ sealed class MainForm : Form
 
         if (model.Snapshot?.Main is { } main)
             menu.Items.Add(new ToolStripMenuItem($"Main ChatGPT — {main.SignIn?.Email ?? "signed out"}", null, (_, _) => model.OpenMain())
-                { Checked = main.Running, Enabled = idle && main.Installed });
+                { Checked = main.Running, Enabled = idle && main.Installed && !model.IsOpening("main") });
         foreach (var status in model.Statuses)
         {
             string title = status.DisplayName + (status.IsSignedIn ? "" : status.IsOpen ? "  (signing in)" : "  (not signed in)");
             var s = status;
-            menu.Items.Add(new ToolStripMenuItem(title, null, (_, _) => model.Open(s)) { Checked = status.IsOpen, Enabled = idle });
+            menu.Items.Add(new ToolStripMenuItem(title, null, (_, _) => model.Open(s)) { Checked = status.IsOpen, Enabled = idle && !model.IsOpening(s.Id) });
         }
         var open = model.Statuses.Where(s => s.IsOpen).ToList();
         if (open.Count > 0)
         {
             var close = new ToolStripMenuItem("Close") { Enabled = idle };
-            foreach (var s in open) close.DropDownItems.Add(s.DisplayName, null, (_, _) => model.Close(s));
+            foreach (var s in open) close.DropDownItems.Add(s.DisplayName, null, (_, _) => model.Close(s)).Enabled = !model.IsOpening(s.Id);
             menu.Items.Add(close);
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Open All Accounts", null, (_, _) => model.OpenAll()) { Enabled = idle && model.CanOpenAll });
-        menu.Items.Add(new ToolStripMenuItem("Close All Accounts", null, (_, _) => model.CloseAll()) { Enabled = idle && open.Count > 0 });
-        menu.Items.Add(new ToolStripMenuItem("Add Account…", null, (_, _) => model.Add()) { Enabled = idle && model.Installed });
+        menu.Items.Add(new ToolStripMenuItem("Close All Accounts", null, (_, _) => model.CloseAll()) { Enabled = idle && !model.OpeningWindows && open.Count > 0 });
+        menu.Items.Add(new ToolStripMenuItem("Add Account…", null, (_, _) => model.Add()) { Enabled = model.CanAdd });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Settings…", null, (_, _) => { ShowWindow(); ShowSettings(); });
         menu.Items.Add("Quit ChatGPT Multi-Accounts", null, (_, _) => Quit());
@@ -494,10 +530,10 @@ sealed class Card : Panel
     }
     readonly Color? highlight;
     readonly bool dim;
-    readonly FlowLayoutPanel actions = new() { WrapContents = false, BackColor = Color.Transparent };
-    readonly FlowLayoutPanel status = new() { WrapContents = false, BackColor = Color.Transparent };
-    readonly Label nameLabel = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Name, ForeColor = Theme.Text, BackColor = Color.Transparent };
-    readonly Label description = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Small, ForeColor = Theme.Secondary, BackColor = Color.Transparent };
+    readonly FlowLayoutPanel actions = new() { WrapContents = false, BackColor = Theme.Card };
+    readonly FlowLayoutPanel status = new() { WrapContents = false, BackColor = Theme.Card };
+    readonly Label nameLabel = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Name, ForeColor = Theme.Text, BackColor = Theme.Card };
+    readonly Label description = new() { AutoSize = true, UseMnemonic = false, Font = Theme.Small, ForeColor = Theme.Secondary, BackColor = Theme.Card };
 
     public Card(string avatarName, string title, List<(string Text, Color Color)> badges, string details, Color? highlight, bool dim)
     {
@@ -547,11 +583,14 @@ sealed class Card : Panel
         finally { fitting = false; }
     }
 
-    public bool UpdateDetails(string text, bool idle)
+    public bool UpdateDetails(string text, bool idle, bool opening)
     {
         if (actions.Enabled != idle) actions.Enabled = idle;
-        if (description.Text == text) return false;
+        var first = actions.Controls.OfType<Button>().FirstOrDefault();
+        string? caption = opening ? "Opening…" : first?.Tag as string;
+        if (description.Text == text && first?.Text == caption) return false;
         int oldHeight = Height;
+        if (first != null && caption != null) first.Text = caption;
         description.Text = text;
         Fit();
         return Height != oldHeight;
@@ -559,7 +598,7 @@ sealed class Card : Panel
 
     public void AddButton(string title, Action action, bool prominent = false, bool enabled = true)
     {
-        var b = new Button { Text = title, Margin = new Padding(6, 0, 0, 0), Enabled = enabled };
+        var b = new Button { Text = title, Tag = title, Margin = new Padding(6, 0, 0, 0), Enabled = enabled };
         Theme.StyleButton(b, prominent && enabled);
         b.Click += (_, _) => action();
         actions.Controls.Add(b);

@@ -10,6 +10,10 @@ sealed class AppModel
     public Snapshot? Snapshot { get; private set; }
     public string? Problem { get; private set; }
     public string? Busy { get; private set; }
+    readonly HashSet<string> opening = new();
+    public bool IsOpening(string id) => opening.Contains(id);
+    public bool OpeningWindows => opening.Count > 0;
+    public bool CanAdd => Installed && Busy == null && !IsOpening("add");
     public Dictionary<string, long> Sizes { get; private set; } = new();
     public event Action? Changed;
 
@@ -180,7 +184,7 @@ sealed class AppModel
     public int OpenCount => Snapshot?.OpenCount ?? 0;
     public bool Installed => Snapshot?.Main.Installed == true;
 
-    public bool CanOpenAll => Snapshot is { } s && (s.ReadyToOpen.Count > 0 || (!s.Main.Running && s.Main.Installed));
+    public bool CanOpenAll => !OpeningWindows && Snapshot is { } s && (s.ReadyToOpen.Count > 0 || (!s.Main.Running && s.Main.Installed));
 
     public string Headline
     {
@@ -315,22 +319,54 @@ sealed class AppModel
 
     public void Add()
     {
+        if (!CanAdd) return;
         if (Prompt.Text("Add a ChatGPT account",
                 "A new ChatGPT window opens at its sign-in screen, next to your main ChatGPT, which keeps running. Sign in there with the other account; it then stays signed in, in its own window, as long as you like.\n\nIf the sign-in page goes straight to an account you already use here, log out on that page and sign in with the other one.\n\nName (optional; it is named after its email otherwise):",
                 "For example: Work", "Open Sign-In Window", allowEmpty: true) is not string name) return;
-        Perform("Opening a new ChatGPT window…", _ => Manager.Add(name.Length == 0 ? null : name));
+        OpenWindows(["add"], () => Manager.Add(name.Length == 0 ? null : name));
+    }
+
+    // Keep profile preparation serialized with sync. Raising a verified running
+    // window doesn't modify a profile and need not wait for another launch.
+    async void OpenWindows(string[] ids, Action launch, int? running = null, Account? account = null)
+    {
+        if (Busy != null || ending.IsCancellationRequested || ids.Length == 0 || ids.Any(IsOpening)) return;
+        opening.UnionWith(ids);
+        Changed?.Invoke();
+        Exception? failure = null;
+        try
+        {
+            // A process can exit between the last snapshot and a Show click.
+            // In that case re-resolve the account on the normal launch queue.
+            if (running is not int pid || !await Task.Run(() => Manager.FocusNotification(pid, account)).ConfigureAwait(false))
+                await work.StartNew(() => { if (!ending.IsCancellationRequested) launch(); }).ConfigureAwait(false);
+        }
+        catch (Exception e) { failure = e; }
+        if (ending.IsCancellationRequested) return;
+        Post(() =>
+        {
+            opening.ExceptWith(ids);
+            Refresh();
+            if (failure != null) Prompt.Error(failure);
+        });
     }
 
     public void Open(AccountStatus status) =>
-        Perform(status.IsOpen ? null : $"Opening {status.DisplayName}…", _ => Manager.Open(status.Id));
+        OpenWindows([status.Id], () => Manager.Open(status.Id), status.Pid, status.Account);
 
-    public void OpenAll() => Perform("Opening every account…", progress => Manager.OpenAll(progress));
+    public void OpenAll()
+    {
+        if (!CanOpenAll || Snapshot is not { } s) return;
+        var ids = s.ReadyToOpen.Select(a => a.Id).ToList();
+        if (!s.Main.Running && s.Main.Installed) ids.Add("main");
+        OpenWindows(ids.ToArray(), () => Manager.OpenAll());
+    }
 
     public void Close(AccountStatus status) => Perform($"Closing {status.DisplayName}…", _ => Manager.Close(status.Id));
 
     public void CloseAll() => Perform("Closing every account…", progress => Manager.CloseAll(progress));
 
-    public void OpenMain() => Perform(null, _ => Manager.OpenMain());
+    public void OpenMain() => OpenWindows(["main"], Manager.OpenMain, Snapshot?.Main.Pid);
 
     public void SyncNow(Action done)
     {

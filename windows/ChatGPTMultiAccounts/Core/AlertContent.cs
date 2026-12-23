@@ -75,6 +75,8 @@ internal sealed record AlertContent(string Title, string Body, string? Surface =
             "permission" => ("Approval required", "Open ChatGPT to review the request."),
             "question" => ("Need your input", "Answer a question to proceed."),
             "turn-result-ready" => ("Result ready", "Open ChatGPT to view the result."),
+            "cloud-complete" => (string.IsNullOrWhiteSpace(notice.CloudTitle) ? "Response ready" : Short(notice.CloudTitle, 140),
+                "ChatGPT finished responding."),
             _ => ("Turn complete", "ChatGPT finished a turn.")
         };
         var (surface, ink) = ReadColors(home, dark);
@@ -83,16 +85,17 @@ internal sealed record AlertContent(string Title, string Body, string? Surface =
             if (notice.Thread is string id && Guid.TryParseExact(id, "D", out _) &&
                 SharedChats.NewestDatabase(home, "state") is string state && new FileInfo(state).LinkTarget == null)
             {
-                var name = Sqlite.ReadOnly(state, $"SELECT name FROM threads WHERE id={Sqlite.Quote(id)} AND archived=0");
-                if (name.FirstOrDefault() is [string label] && !string.IsNullOrWhiteSpace(label)) title = Short(label, 140);
+                var name = Sqlite.ReadOnly(state, $"SELECT name,rollout_path FROM threads WHERE id={Sqlite.Quote(id)} AND archived=0");
+                if (name.FirstOrDefault() is [string label, _] && !string.IsNullOrWhiteSpace(label)) title = Short(label, 140);
                 // Never infer an answer from another account, the most recent thread or an unfinished turn.
-                if (name.Count == 1 && notice.Kind == "turn-complete" && notice.Turn is string turn &&
+                if (name is [[_, string path]] && CompletionMonitor.HistoryKey(id, path) is string session &&
+                    notice.Kind == "turn-complete" && notice.Turn is string turn &&
                     Guid.TryParseExact(turn, "D", out _) && SharedChats.NewestDatabase(home, "thread_history") is string history &&
                     new FileInfo(history).LinkTarget == null)
                 {
                     var item = Sqlite.ReadOnly(history, "SELECT i.item_json FROM thread_items i JOIN thread_turns t ON " +
                         "i.thread_id=t.thread_id AND i.turn_id=t.turn_id AND i.item_id=t.final_agent_item_id " +
-                        $"WHERE t.thread_id={Sqlite.Quote(id)} AND t.turn_id={Sqlite.Quote(turn)} AND t.status='completed' " +
+                        $"WHERE t.thread_id={Sqlite.Quote(session)} AND t.turn_id={Sqlite.Quote(turn)} AND t.status='completed' " +
                         "AND i.item_type='agentMessage' AND length(i.item_json)<1048576 LIMIT 1");
                     if (item.FirstOrDefault() is [string json])
                     {

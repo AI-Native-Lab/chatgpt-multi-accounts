@@ -1599,6 +1599,130 @@ try
     Check(AlertContent.Read(replica, preview, false) is { Title: "Local task", Body: "OK" } && AlertContent.Read(replica, preview with { Turn = tid }, false).Body != "OK",
         "a banner can only display the final assistant reply from the exact turn that emitted it");
 
+    Console.WriteLine("Account-local completion alerts");
+    {
+        string originHome = Path.Combine(root5, "alert-source"), copyHome = Path.Combine(root5, "alert-copy");
+        long finishedAt = instant.ToUnixTimeSeconds();
+        string execution = $"session_loop{{thread_id={tid}}}:submission_dispatch{{otel.name=\"op.dispatch.turn_input\"}}:" +
+            $"codex.turn_input{{conversation.id={tid} turn.id=\"{streaming}\"}}:turn{{}}";
+        string LogDatabase(string home) => Path.Combine(home, "logs_2.sqlite");
+        foreach (var home in new[] { originHome, copyHome })
+        {
+            Directory.CreateDirectory(home);
+            Db(home);
+            Row(home, tid, continuation, 1000);
+            Sqlite.Execute(Database(home), "ALTER TABLE threads ADD COLUMN name TEXT DEFAULT 'Resumed';");
+            Sqlite.Execute(HistoryFile(home),
+                "CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,completed_at INTEGER,final_agent_item_id TEXT);" +
+                $"INSERT INTO thread_turns VALUES('{suffix}','{streaming}','completed',{finishedAt},'answer');" +
+                "CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT);" +
+                $"INSERT INTO thread_items VALUES('{suffix}','{streaming}','answer','agentMessage','{{\"text\":\"Finished here\"}}');");
+            Sqlite.Execute(LogDatabase(home), "CREATE TABLE logs(ts INTEGER,target TEXT,thread_id TEXT,feedback_log_body TEXT);");
+        }
+        void LogExecution(string home, string prefix) => Sqlite.Execute(LogDatabase(home),
+            $"INSERT INTO logs VALUES({finishedAt},'codex_core::session::turn','{tid}',{Sqlite.Quote(prefix)});");
+        LogExecution(copyHome, "quoted " + execution);
+        LogExecution(copyHome, execution.Replace(streaming, tid));
+        LogExecution(copyHome, execution.Replace(tid, suffix));
+        LogExecution(originHome, execution);
+        LogExecution(originHome, execution);
+        var homes = new Dictionary<int, string> { [1] = copyHome, [2] = originHome };
+        var starts = homes.Keys.ToDictionary(pid => pid, _ => instant.AddHours(-2));
+        var watcher = new CompletionMonitor(instant.AddHours(-1));
+        var batch = new List<DesktopNotice>();
+        watcher.Merge(batch, homes, starts, instant, true);
+        Check(batch.Count == 0, "native alerts have priority during the grace period");
+        watcher.Merge(batch, homes, starts, instant.AddSeconds(3), true);
+        Check(batch is [{ Pid: 2, Kind: "turn-complete" } found] && found.Thread == tid && found.Turn == streaming &&
+            AlertContent.Read(originHome, found, false) is { Title: "Resumed", Body: "Finished here" },
+            "only the executing profile reports a resumed task and previews its physical session's final answer");
+        batch.Add(new DesktopNotice(2, null, instant.AddSeconds(4)));
+        watcher.Merge(batch, homes, starts, instant.AddSeconds(5), true);
+        Check(batch is [{ Kind: null }], "a late native banner is deduplicated without suppressing a click");
+        batch.Clear();
+        var native = new DesktopNotice(2, "turn-complete", instant) { Thread = tid, Turn = streaming };
+        batch.Add(native);
+        var early = new CompletionMonitor(instant.AddMinutes(-2));
+        early.Merge(batch, homes, starts, instant, true);
+        Check(batch.SequenceEqual([native]), "normal completion banners pass through immediately");
+        batch.Clear();
+        early.Merge(batch, homes, starts, instant.AddSeconds(3), true);
+        Check(batch.Count == 0, "a desktop banner prevents the fallback from repeating it");
+        var muted = new CompletionMonitor(instant.AddMinutes(-2));
+        muted.Merge(batch, homes, starts, instant.AddSeconds(3), false);
+        muted.Merge(batch, homes, starts, instant.AddSeconds(6), true);
+        Check(batch.Count == 0, "turns finished while alerts were disabled are not replayed");
+        new CompletionMonitor(instant.AddMilliseconds(10)).Merge(batch, homes, starts, instant.AddSeconds(3), true);
+        Check(batch.Count == 0, "no replay on manager restart in the same second");
+        var pendingAlerts = new CompletionMonitor(instant.AddHours(-1));
+        Sqlite.Execute(HistoryFile(originHome), "UPDATE thread_turns SET status='inProgress'");
+        pendingAlerts.Merge(batch, homes, starts, instant.AddSeconds(3), true);
+        Check(batch.Count == 0, "synced rows, quoted records, unrelated turns and running work cannot trigger an alert");
+        Sqlite.Execute(HistoryFile(originHome), "UPDATE thread_turns SET status='failed'");
+        pendingAlerts.Merge(batch, homes, starts, instant.AddSeconds(5), true);
+        Check(batch.Count == 0, "a failed turn is not reported as successfully completed");
+        Sqlite.Execute(HistoryFile(originHome), "UPDATE thread_turns SET status='completed'");
+        Sqlite.Execute(Database(originHome), "UPDATE threads SET source='{subagent}'");
+        pendingAlerts.Merge(batch, homes, starts, instant.AddSeconds(7), true);
+        Check(batch.Count == 0, "background agent replies are excluded");
+        Sqlite.Execute(Database(originHome), "UPDATE threads SET source='vscode'");
+        starts[2] = instant.AddSeconds(1);
+        pendingAlerts.Merge(batch, homes, starts, instant.AddSeconds(9), true);
+        Check(batch.Count == 0, "a reopened profile cannot inherit a previous process's completion");
+        starts[2] = instant.AddHours(-1);
+        pendingAlerts.Merge(batch, homes, starts, instant.AddSeconds(11), true);
+        Check(batch is [{ Pid: 2 }], "a delayed turn index can still supply the missing banner");
+    }
+
+    Console.WriteLine("Cloud account completion alerts");
+    {
+        string home = Path.Combine(root5, "cloud-owner");
+        string cloudCatalog = Path.Combine(Directory.CreateDirectory(Path.Combine(home, "sqlite")).FullName, "codex.db");
+        var homes = new Dictionary<int, string> { [92] = home, [93] = Path.Combine(root5, "other") };
+        var starts = homes.Keys.ToDictionary(pid => pid, _ => instant.AddMinutes(-1));
+        string log = LogName(92, 0);
+        string Reply(int seconds = 0) =>
+            $"{instant.AddSeconds(seconds):yyyy-MM-dd'T'HH:mm:ss.fff'Z'} info [electron-message-handler] " +
+            $"chatgpt_conversation_refetch_completed asyncStatus=null conversationId={tid} currentNodeApplied=true " +
+            "mappingSize=208 reason=explicit_update rendererWebContentsId=9 rendererWindowAppearance=primary " +
+            "rendererWindowFocused=false rendererWindowId=1 rendererWindowVisible=false snapshotMappingSize=198 " +
+            "statusAfter=idle statusBefore=idle\r\n";
+        long stamp = instant.ToUnixTimeSeconds() - 4;
+        Sqlite.Execute(cloudCatalog, "CREATE TABLE local_thread_catalog_hosts(host_id,host_kind);" +
+            "INSERT INTO local_thread_catalog_hosts VALUES(1,'chatgpt');" +
+            "CREATE TABLE local_thread_catalog(host_id,thread_id,source_kind,source_updated_at,display_title,missing_candidate,chatgpt_async_status);" +
+            $"INSERT INTO local_thread_catalog VALUES(1,'{tid}','chatgpt',{stamp}.863,'Cloud reply',0,NULL)");
+        var watcher = new NotificationMonitor(instant.AddSeconds(-5), noticeRoot);
+        List<DesktopNotice> Read(int seconds, bool enabled = true, bool previews = true) =>
+            watcher.Read(homes.Keys.ToHashSet(), instant.AddSeconds(seconds), starts, enabled ? homes : null, previews);
+        File.WriteAllText(LogName(93, 0), Reply());
+        File.WriteAllText(log, Reply(-6) + Reply().Replace("explicit_update", "missed_messages") +
+            Reply().Replace("statusAfter=idle", "statusAfter=active-tpp-turn") +
+            Reply().Replace("asyncStatus=null", "asyncStatus=3") +
+            Reply().Replace("currentNodeApplied=true", "currentNodeApplied=false") + "quoted " + Reply());
+        Check(Read(0).Count == 0, "ignore history reloads, running turns, unrelated profiles and pre-launch updates");
+        File.AppendAllText(log, Reply()[..^1]);
+        Check(Read(1).Count == 0, "a partial cloud event waits for the full record");
+        File.AppendAllText(log, "\n");
+        Check(Read(2) is [{ Pid: 92, Kind: "cloud-complete", Thread: null, Turn: null } cloud] &&
+            AlertContent.Read(home, cloud, false).Title == "Cloud reply",
+            "a hidden cloud window gets its own banner without a local chat link");
+        File.AppendAllText(log, Reply(3));
+        Check(Read(3).Count == 0 && Read(24).Count == 0, "duplicate renderer events cannot repeat a catalog revision");
+        File.AppendAllText(log, Reply(40));
+        Check(Read(40).Count == 0, "stale catalog entries do not confirm a completion");
+        Sqlite.Execute(cloudCatalog, $"UPDATE local_thread_catalog SET source_updated_at={stamp + 40}.12");
+        Check(Read(41, previews: false) is [{ Pid: 92, CloudTitle: null } redactedCloud] &&
+            AlertContent.Read(home, redactedCloud, false).Title == "Response ready",
+            "late catalog confirmation works with title previews disabled");
+        File.AppendAllText(log, Reply(42));
+        Sqlite.Execute(cloudCatalog, $"UPDATE local_thread_catalog SET source_updated_at={stamp + 42}.15");
+        Check(Read(42, enabled: false).Count == 0 && Read(43).Count == 0, "no cloud alert replay after unmuting");
+        File.AppendAllText(log, Reply(44));
+        starts[92] = instant.AddSeconds(45);
+        Check(Read(45).Count == 0, "a recycled PID cannot claim an earlier cloud reply");
+    }
+
     Console.WriteLine("Usage windows and workspace separation");
     var quotaUser = new SignIn(Email: "a@example.com", Plan: "team", UserId: "test", WorkspaceId: "work");
     var quotaSchedule = new UsageRefresh();
@@ -1641,6 +1765,12 @@ try
     var limitsJson = JsonNode.Parse("""{"accountId":"work","rateLimits":{"planType":"team","primary":{"windowDurationMins":10080,"usedPercent":79,"resetsAt":202600},"secondary":{"windowDurationMins":300,"usedPercent":14,"resetsAt":6160}}}""")!;
     var plans = UsageReader.Parse(quotaUser, sessionsJson, limitsJson, new(), 1000);
     string actualUsage = plans[0].Describe(1000, true);
+    string AsOf(long stamp) => "as of " + DateTimeOffset.FromUnixTimeSeconds(stamp).ToLocalTime().ToString("dd MMM HH:mm");
+    Check(actualUsage.EndsWith(AsOf(1000)) && plans[0].Describe(1060, true).EndsWith(AsOf(1000)),
+        "fresh Team limits show the reading time, which stays fixed while countdowns advance");
+    Check(!plans[1].Describe(1000, false).Contains("as of") &&
+        !(plans[0] with { Checked = long.MaxValue }).Describe(1000, true).Contains("as of"),
+        "an unread workspace or invalid cached time cannot show a fabricated date");
     Check(actualUsage.Contains("5-hour 86% (resets in 1h 26m)") && actualUsage.Contains("Weekly 21% (resets in 2d 8h 0m)"),
         "durations identify buckets even when the response swaps them");
     Check(plans.Count == 2 && plans[1].Label == "Personal" && !plans[1].Describe(1000, false).Contains('%'),
@@ -1662,6 +1792,9 @@ try
     Check(personalRows.Count == 2 && personalRows[0] is { Label: "Plus", Short.Used: 78, Week.Used: 13 } &&
         personalRows[1] == plans[0], "Plus displays both limits and preserves the previous Team reading");
     var backToTeam = UsageReader.Parse(quotaUser, sessionsJson, limitsJson, personalRows, 1100);
+    Check(personalRows[0].Describe(1050, true).EndsWith(AsOf(1050)) &&
+        backToTeam[0].Describe(1100, true).EndsWith(AsOf(1100)) && backToTeam[1].Describe(1100, false).EndsWith(AsOf(1050)),
+        "Plus and Team keep their own reading times when the active workspace changes");
     Check(backToTeam.Count == 2 && backToTeam[0].Label == "Team" && backToTeam[1] == personalRows[0],
         "returning to Team keeps the personal limits separate");
     try { UsageReader.Parse(personalLogin, sessionsJson, homeLimits, plans, 1000); Check(false, "late personal limits should be rejected"); }

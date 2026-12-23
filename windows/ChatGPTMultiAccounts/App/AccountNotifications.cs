@@ -7,6 +7,7 @@ namespace ChatGPTMultiAccounts.App;
 sealed class AccountNotifications(AppModel model) : IDisposable
 {
     readonly NotificationMonitor monitor = new(DateTimeOffset.UtcNow);
+    readonly CompletionMonitor completions = new(DateTimeOffset.UtcNow);
     readonly Dictionary<int, NoticeWindow> visible = new();
     bool reading, stopped;
     long next, generation;
@@ -23,32 +24,44 @@ sealed class AccountNotifications(AppModel model) : IDisposable
                 if (!pids.Contains(pid) || !model.Settings.AccountAlerts) visible[pid].Close();
             if (pids.Count == 0) return;
             int foreground = Native.ForegroundPid();
+            var homes = snapshot.OpenAccounts.ToDictionary(a => a.Pid!.Value, a => model.Manager.Layout.CodexHome(a.Account));
+            if (snapshot.Main.Pid is int main) homes[main] = model.Manager.Layout.MainCodexHome;
             var content = new Dictionary<DesktopNotice, AlertContent>();
             var notices = await Task.Run(() =>
             {
                 var now = DateTimeOffset.UtcNow;
-                var result = monitor.Read(pids, now, snapshot.NoticeSources);
+                var result = monitor.Read(pids, now, snapshot.NoticeSources,
+                    model.Settings.AccountAlerts ? homes : null, model.Settings.AlertPreviews);
                 if (result.All(n => n.Kind != null) && snapshot.Accounts.All(a => a.Pid != foreground)
                     && monitor.Recover(foreground, snapshot.NoticeSources, now, model.Manager.IsNotificationLaunch,
                         WindowsToast.FindDelivery) is { } recovered && Native.ForegroundPid() == foreground)
                     result.Add(recovered);
+                completions.Merge(result, homes, snapshot.NoticeSources, now, model.Settings.AccountAlerts);
                 if (model.Settings.AccountAlerts)
                     foreach (var notice in result.Where(n => n.Kind != null))
                     {
                         var issuer = snapshot.Accounts.Find(a => a.Pid == notice.Pid);
                         string home = issuer == null ? model.Manager.Layout.MainCodexHome : model.Manager.Layout.CodexHome(issuer.Account);
-                        content[notice] = AlertContent.Read(home, model.Settings.AlertPreviews ? notice : notice with { Thread = null, Turn = null }, Theme.Dark);
+                        content[notice] = AlertContent.Read(home, model.Settings.AlertPreviews ? notice :
+                            notice with { Thread = null, Turn = null, CloudTitle = null }, Theme.Dark);
                     }
                 return result;
             });
             if (stopped) return;
-            foreach (var notice in notices)
+            foreach (var notice in notices.OrderBy(n => n.Time))
             {
                 var issuer = snapshot.Accounts.Find(x => x.Pid == notice.Pid);
-                if (!pids.Contains(notice.Pid)) continue;
+                if (model.Snapshot?.NoticeSources.TryGetValue(notice.Pid, out var launched) != true ||
+                    launched != snapshot.NoticeSources.GetValueOrDefault(notice.Pid)) continue;
                 if (notice.Kind != null)
                 {
-                    if (content.TryGetValue(notice, out var details)) ShowNotice(notice.Pid, issuer, details, false, notice.Thread);
+                    if (content.TryGetValue(notice, out var details))
+                    {
+                        ShowNotice(notice.Pid, issuer, details, false, notice.Thread);
+                        if (visible.ContainsKey(notice.Pid))
+                            AccountManager.AppendLog($"Manager alert shown. Account {issuer?.Number.ToString() ?? "main"}, {notice.Kind}.",
+                                model.Manager.Layout.LogFile);
+                    }
                 }
                 else
                 {
