@@ -1584,6 +1584,40 @@ try
     var localIdentity = AlertContent.LocalIds($"turn-[\"ignored\",\"ignored\",\"local\",\"{tid}\",\"{suffix}\"]");
     Check(localIdentity == (tid, suffix) && AlertContent.LocalIds($"turn-[null,null,\"remote\",\"{tid}\",\"{suffix}\"]") == (null, null)
         && AlertContent.LocalIds("turn-[") == (null, null), "previews require a local conversation and ignore malformed and remote identifiers");
+    {
+        var target = new NotificationScroll(Guid.Parse(tid), false);
+        var remoteTarget = target with { Cloud = true };
+        var localNotice = new DesktopNotice(42, "turn-complete", instant) { Thread = tid };
+        Check(NotificationScroll.Target(localNotice) == target &&
+              NotificationScroll.Target(localNotice with { Thread = null, CloudThread = tid }) == remoteTarget &&
+              NotificationScroll.Target(localNotice with { CloudThread = tid }) == null &&
+              NotificationScroll.Target(localNotice with { Thread = null }) == null &&
+              NotificationScroll.Target(localNotice with { Thread = Guid.Empty.ToString() }) == null,
+            "scroll requires an unambiguous conversation independent of preview visibility");
+        string route = JsonSerializer.Serialize(new { route = "/local/" + tid + "?hostId=local", row = new { sidebarThreadLocationId = "chats" } });
+        Check(target.Matches(route) && target.Matches(JsonSerializer.Serialize("/local/" + tid)) &&
+              !target.Matches(JsonSerializer.Serialize("/local/" + suffix + "?id=" + tid)) &&
+              !target.Matches(JsonSerializer.Serialize("/local/" + tid + "/review")) && !target.Matches("{") &&
+              !target.Matches("null") && !target.Matches("{\"row\":{}}"),
+            "only the selected local thread qualifies, including both desktop route formats");
+        Check(!remoteTarget.Matches(route) && remoteTarget.Matches(JsonSerializer.Serialize("/c/" + tid)) &&
+              remoteTarget.Matches(JsonSerializer.Serialize("/g/project/c/" + tid)) &&
+              !target.Matches(JsonSerializer.Serialize("/c/" + tid)),
+            "cloud and local controls are never mixed");
+        var scrollHome = Directory.CreateDirectory(Path.Combine(root5, "alert-scroll")).FullName;
+        var routeDb = Path.Combine(scrollHome, ".codex-global-state.sqlite");
+        Check(!target.IsSelected(scrollHome), "missing route cannot scroll an unrelated conversation");
+        Sqlite.Execute(routeDb, "CREATE TABLE settings(scope,key,value);" +
+            $"INSERT INTO settings VALUES('electron-owner-atoms:first','desktop-last-route-v1',{Sqlite.Quote(route)})");
+        Check(target.IsSelected(scrollHome), "a single workspace can confirm the requested route");
+        Sqlite.Execute(routeDb, "INSERT INTO settings VALUES('electron-owner-atoms:second','desktop-last-route-v1','\"/\"')");
+        Check(!target.IsSelected(scrollHome), "an ambiguous workspace waits for account selection");
+        Fake.SignIn(scrollHome, "someone@example.com", "profile-user", "business", "team");
+        Sqlite.Execute(routeDb, "INSERT INTO settings VALUES('electron-owner-atoms:first','chatgpt-work-models-v1/profile-user/business','[]')");
+        Check(target.IsSelected(scrollHome), "the logged-in workspace supplies the navigation target");
+        Sqlite.Execute(routeDb, "UPDATE settings SET value='\"/\"' WHERE key='desktop-last-route-v1'");
+        Check(!target.IsSelected(scrollHome), "a navigation away cancels further attempts");
+    }
     var colors = AlertContent.Colors(["[desktop]", "appearanceTheme = \"dark\"", "[desktop.appearanceDarkChromeTheme]",
         "surface = \"#0d767d\"", "ink = \"#ffffff\"", "[desktop.appearanceDarkChromeTheme.semanticColors]", "surface = \"#ffff00\""], false);
     Check(colors == ("#0d767d", "#ffffff") && AlertContent.Colors(["[desktop.appearanceDarkChromeTheme]", "surface = \"invalid\""], true).Surface == null,
@@ -1704,7 +1738,7 @@ try
         File.AppendAllText(log, Reply()[..^1]);
         Check(Read(1).Count == 0, "a partial cloud event waits for the full record");
         File.AppendAllText(log, "\n");
-        Check(Read(2) is [{ Pid: 92, Kind: "cloud-complete", Thread: null, Turn: null } cloud] &&
+        Check(Read(2) is [{ Pid: 92, Kind: "cloud-complete", Thread: null, Turn: null } cloud] && cloud.CloudThread == tid &&
             AlertContent.Read(home, cloud, false).Title == "Cloud reply",
             "a hidden cloud window gets its own banner without a local chat link");
         File.AppendAllText(log, Reply(3));
@@ -1712,7 +1746,7 @@ try
         File.AppendAllText(log, Reply(40));
         Check(Read(40).Count == 0, "stale catalog entries do not confirm a completion");
         Sqlite.Execute(cloudCatalog, $"UPDATE local_thread_catalog SET source_updated_at={stamp + 40}.12");
-        Check(Read(41, previews: false) is [{ Pid: 92, CloudTitle: null } redactedCloud] &&
+        Check(Read(41, previews: false) is [{ Pid: 92, CloudTitle: null } redactedCloud] && redactedCloud.CloudThread == tid &&
             AlertContent.Read(home, redactedCloud, false).Title == "Response ready",
             "late catalog confirmation works with title previews disabled");
         File.AppendAllText(log, Reply(42));

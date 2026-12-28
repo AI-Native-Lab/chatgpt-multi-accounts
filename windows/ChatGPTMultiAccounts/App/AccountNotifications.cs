@@ -9,7 +9,8 @@ sealed class AccountNotifications(AppModel model) : IDisposable
     readonly NotificationMonitor monitor = new(DateTimeOffset.UtcNow);
     readonly CompletionMonitor completions = new(DateTimeOffset.UtcNow);
     readonly Dictionary<int, NoticeWindow> visible = new();
-    bool reading, stopped;
+    bool reading;
+    volatile bool stopped;
     long next, generation;
 
     public async void Poll()
@@ -57,7 +58,7 @@ sealed class AccountNotifications(AppModel model) : IDisposable
                 {
                     if (content.TryGetValue(notice, out var details))
                     {
-                        ShowNotice(notice.Pid, issuer, details, false, notice.Thread);
+                        ShowNotice(notice.Pid, issuer, details, false, notice);
                         if (visible.ContainsKey(notice.Pid))
                             AccountManager.AppendLog($"Manager alert shown. Account {issuer?.Number.ToString() ?? "main"}, {notice.Kind}.",
                                 model.Manager.Layout.LogFile);
@@ -66,7 +67,7 @@ sealed class AccountNotifications(AppModel model) : IDisposable
                 else
                 {
                     if (visible.TryGetValue(notice.Pid, out var old)) old.Close();
-                    OpenNative(notice, issuer?.Account, ++generation);
+                    OpenNative(notice, issuer?.Account, Interlocked.Increment(ref generation));
                 }
             }
         }
@@ -83,6 +84,7 @@ sealed class AccountNotifications(AppModel model) : IDisposable
             bool Current() => !stopped && generation == request && model.Snapshot?.NoticeSources.ContainsKey(pid) == true;
             if (!Current() || DateTimeOffset.UtcNow - click.Time > NotificationFocus.Lifetime ||
                 !model.Manager.FocusNotification(pid, account)) return;
+            FollowReply(click, account, request);
             bool corrected = false;
             int initial = Native.ForegroundPid();
             while (Current() && DateTimeOffset.UtcNow - click.Time < NotificationFocus.Lifetime)
@@ -116,18 +118,27 @@ sealed class AccountNotifications(AppModel model) : IDisposable
             model.Manager.Layout.CodexHome(issuer.Account), new(pid, "test", DateTimeOffset.UtcNow), Theme.Dark), true);
     }
 
-    void ShowNotice(int pid, AccountStatus? issuer, AlertContent content, bool test, string? thread = null)
+    void FollowReply(DesktopNotice click, Account? account, long request)
+    {
+        if (NotificationScroll.Target(click) is not { } target) return;
+        var layout = model.Manager.Layout;
+        string home = account == null ? layout.MainCodexHome : layout.CodexHome(account);
+        bool Current() => !stopped && Interlocked.Read(ref generation) == request;
+        _ = Task.Run(() => ChatScroll.Follow(click.Pid, home, target, Current, layout.LogFile));
+    }
+
+    void ShowNotice(int pid, AccountStatus? issuer, AlertContent content, bool test, DesktopNotice? notice = null)
     {
         if (visible.TryGetValue(pid, out var old)) old.Close();
         async void Focus()
         {
             try
             {
-                long request = ++generation;
+                long request = Interlocked.Increment(ref generation);
                 // A local deep link also restores a hidden window. Sending a plain
                 // activation first would race it and can land on the wrong screen.
                 bool navigated = false;
-                if (!test && thread != null)
+                if (!test && notice?.Thread is string thread)
                 {
                     try { navigated = await Task.Run(() => model.Manager.OpenNotificationChat(pid, issuer?.Account, thread)); }
                     catch (Exception e) { System.Diagnostics.Debug.WriteLine(e.GetType().Name); }
@@ -136,6 +147,8 @@ sealed class AccountNotifications(AppModel model) : IDisposable
                 }
                 if (navigated || model.Manager.FocusNotification(pid, issuer?.Account))
                 {
+                    if (!test && notice != null && (navigated || notice.CloudThread != null))
+                        FollowReply(notice, issuer?.Account, request);
                     AccountManager.AppendLog((test ? "Test" : "Account") + " alert activated. Issuer foreground: " +
                         (Native.ForegroundPid() == pid), model.Manager.Layout.LogFile);
                 }

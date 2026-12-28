@@ -257,6 +257,13 @@ static class Native
         var window = GetForegroundWindow();
         return window != IntPtr.Zero && GetWindowThreadProcessId(window, out uint pid) != 0 ? (int)pid : 0;
     }
+
+    internal static IntPtr ForegroundChat(int pid)
+    {
+        var window = GetForegroundWindow();
+        return window != IntPtr.Zero && GetWindowThreadProcessId(window, out uint owner) != 0 &&
+            owner == pid && InteractiveChatWindow(window) ? window : IntPtr.Zero;
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct LastInputInfo { public uint Size, Tick; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInputInfo info);

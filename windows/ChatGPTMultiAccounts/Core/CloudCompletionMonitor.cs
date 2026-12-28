@@ -63,7 +63,7 @@ internal sealed class CloudCompletionMonitor(DateTimeOffset started)
                     stamp <= delivered.GetValueOrDefault(key)) continue;
                 pending.Remove(key);
                 delivered[key] = stamp;
-                notices.Add(new(pid, "cloud-complete", time) { CloudTitle = title as string });
+                notices.Add(new(pid, "cloud-complete", time) { CloudThread = chat, CloudTitle = title as string });
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

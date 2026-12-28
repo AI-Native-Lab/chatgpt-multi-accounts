@@ -9,6 +9,7 @@ internal sealed record DesktopNotice(int Pid, string? Kind, DateTimeOffset Time)
 {
     internal string? Thread { get; init; }
     internal string? Turn { get; init; }
+    internal string? CloudThread { get; init; }
     internal string? CloudTitle { get; init; }
 }
 
@@ -32,7 +33,7 @@ internal sealed class NotificationMonitor
     const string ForwardPermission = " info [notifications-service] [desktop-notifications] forward show kind=permission notificationId=";
     readonly Dictionary<string, (DateTimeOffset At, Guid Thread, string? Digest)> permissions = new();
     readonly Dictionary<string, DateTimeOffset> seen = new();
-    readonly Dictionary<string, (int Pid, DateTimeOffset Time)> origins = new();
+    readonly Dictionary<string, (int Pid, DateTimeOffset Time, string? Thread)> origins = new();
     readonly DateTimeOffset started;
     readonly CloudCompletionMonitor cloud;
     readonly string[] roots;
@@ -52,11 +53,11 @@ internal sealed class NotificationMonitor
         if (!systemLaunch(foreground, launch) || delivery(launch) is not DateTimeOffset sent) return null;
         var near = origins.Where(x => Math.Abs((x.Value.Time - sent).TotalMilliseconds) <= 200).ToList();
         if (near.Count != 1) return null;
-        var (key, (pid, shown)) = near[0];
+        var (key, (pid, shown, thread)) = near[0];
         if (pid == foreground || pid <= 0 || !sources.TryGetValue(pid, out var since) ||
             shown < since || !seen.TryAdd("open/" + key, now)) return null;
         lastOpen = launch;
-        return new(pid, null, launch);
+        return new(pid, null, launch) { Thread = thread };
     }
 
     public NotificationMonitor(DateTimeOffset started, params string[] roots)
@@ -164,8 +165,8 @@ internal sealed class NotificationMonitor
             if (kind != null)
             {
                 if (origins.TryGetValue(key, out var prev) && prev.Pid != pid)
-                    origins[key] = (0, time); // ambiguous, including after an issuer closes
-                else origins[key] = (pid, time);
+                    origins[key] = (0, time, null); // ambiguous, including after an issuer closes
+                else origins[key] = (pid, time, notice.Thread);
                 if (fresh && seen.TryAdd($"show/{pid}/{key}/{time.Ticks}", time)) notices.Add(notice);
                 continue;
             }
@@ -178,7 +179,7 @@ internal sealed class NotificationMonitor
                 pid = sender.Pid;
             }
             // With a rotated log the native callback is the only explicit evidence available.
-            notices.Add(notice with { Pid = pid });
+            notices.Add(notice with { Pid = pid, Thread = sender.Thread ?? notice.Thread });
         }
         cloud.Collect(notices, homes, processStarts, now, previews);
         return notices;

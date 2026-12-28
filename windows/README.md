@@ -159,6 +159,14 @@ local chat first. Generic test alerts and events without a conversation ID only 
 Closing the account also dismisses its alerts. To test activation without sending a message,
 open an extra account and choose **Test account alert** in its menu.
 
+After a banner click, the manager waits for the issuing window to come forward and checks
+that ChatGPT selected the conversation from the alert. It uses Windows UI Automation to
+invoke ChatGPT's **Scroll to bottom** button and checks again while replies finish loading.
+It sends no keystrokes and leaves the draft alone. Switching windows or conversations
+stops the check. If the conversation cannot be confirmed or ChatGPT doesn't expose a
+unique supported button, the manager leaves the scroll position alone. Test alerts only
+raise the account window.
+
 If ChatGPT finishes a local task without requesting a desktop banner, the manager checks
 the running profile's recent Codex execution records and its completed turn index. The thread
 and turn IDs must match. A synchronized copy of the conversation alone cannot trigger an alert.
@@ -169,8 +177,9 @@ the foreground. Disable **Show clickable account alerts** to stop the checks and
 For cloud conversations the manager looks for a completed explicit update in the issuing
 window's desktop log and a recent matching entry in that profile's ChatGPT catalog. This
 works even with a hidden window. History reloads and updates for ongoing tasks are ignored.
-These banners can show a conversation title and raise the issuing window. They don't
-include cloud message text or navigate to another conversation. If the desktop app omits
+These banners can show a conversation title and raise the issuing window. They scroll
+only if that cloud conversation is already selected. They don't include cloud message
+text or navigate to another conversation. If the desktop app omits
 the update or the catalog entry, the manager cannot confirm the reply.
 
 To avoid opening an extra default ChatGPT window from a Windows banner, keep account alerts enabled
