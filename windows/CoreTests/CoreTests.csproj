@@ -10,7 +10,9 @@
 
   <ItemGroup>
     <Compile Include="..\ChatGPTMultiAccounts\Core\*.cs" Link="Core\%(Filename)%(Extension)" />
+    <Compile Include="..\ChatGPTMultiAccounts\App\AppSettings.cs" Link="App\AppSettings.cs" />
     <PackageReference Include="System.Management" Version="8.0.0" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
   </ItemGroup>
 
