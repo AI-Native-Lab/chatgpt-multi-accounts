@@ -13,18 +13,18 @@ static class Theme
     public static Color Border => Dark ? Color.FromArgb(60, 60, 60) : Color.FromArgb(225, 225, 225);
     public static Color Text => Dark ? Color.FromArgb(240, 240, 240) : Color.FromArgb(26, 26, 26);
     public static Color Secondary => Dark ? Color.FromArgb(170, 170, 170) : Color.FromArgb(96, 96, 96);
-    public static readonly Color Accent = Color.FromArgb(16, 163, 127);   // ChatGPT's green
+    public static readonly Color Accent = Dark ? Color.FromArgb(23, 168, 133) : Color.FromArgb(16, 163, 127);   // ChatGPT's green
     public static readonly Color Blue = Color.FromArgb(0, 120, 212);
-    public static readonly Color Green = Color.FromArgb(16, 137, 62);
-    public static readonly Color Orange = Color.FromArgb(202, 80, 16);
-    public static readonly Color Gray = Color.FromArgb(118, 118, 118);
+    public static readonly Color Green = Dark ? Color.FromArgb(100, 210, 145) : Color.FromArgb(16, 137, 62);
+    public static readonly Color Orange = Dark ? Color.FromArgb(249, 164, 91) : Color.FromArgb(202, 80, 16);
+    public static readonly Color Gray = Dark ? Color.FromArgb(188,188,188) : Color.FromArgb(118, 118, 118);
 
-    public static readonly Font Body = new("Segoe UI", 9.75f);
-    public static readonly Font Small = new("Segoe UI", 8.75f);
-    public static readonly Font Badge = new("Segoe UI Semibold", 8f);
-    public static readonly Font Heading = new("Segoe UI Semibold", 11.5f);
-    public static readonly Font Title = new("Segoe UI Semibold", 15f);
-    public static readonly Font Name = new("Segoe UI Semibold", 11f);
+    public static readonly Font Body = new("Microsoft YaHei UI", 9.75f);
+    public static readonly Font Small = new("Microsoft YaHei UI", 8.75f);
+    public static readonly Font Badge = new("Microsoft YaHei UI", 8f, FontStyle.Bold);
+    public static readonly Font Heading = new("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
+    public static readonly Font Title = new("Microsoft YaHei UI", 15f, FontStyle.Bold);
+    public static readonly Font Name = new("Microsoft YaHei UI", 11f, FontStyle.Bold);
 
     public static Color Tint(Color c, double amount) =>
         Color.FromArgb((int)(Card.R + (c.R - Card.R) * amount), (int)(Card.G + (c.G - Card.G) * amount), (int)(Card.B + (c.B - Card.B) * amount));
@@ -71,5 +71,12 @@ static class Theme
         b.ForeColor = prominent ? Color.White : Text;
         b.FlatAppearance.MouseOverBackColor = prominent ? ControlPaint.Dark(Accent, 0.05f) : Tint(Text, 0.06);
         b.UseVisualStyleBackColor = false;
+        if (Dark) b.Paint += (_, e) => {
+            if(b.Enabled) return;
+            var r = b.ClientRectangle; r.Inflate(-1,-1);
+            using var bg = new SolidBrush(Color.FromArgb(48,48,48));
+            e.Graphics.FillRectangle(bg,r);
+            TextRenderer.DrawText(e.Graphics,b.Text,b.Font,r,Color.FromArgb(160,160,160),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+        };
     }
 }

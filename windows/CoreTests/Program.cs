@@ -22,7 +22,7 @@ string root = Path.Combine(Path.GetTempPath(), "cma-tests-" + Guid.NewGuid().ToS
 var layout = new Layout
 {
     MainCodexHome = Path.Combine(root, "main-codex"), MainData = Path.Combine(root, "main-data"),
-    Home = Path.Combine(root, "home"), Launcher = "fake", LocalAppData = Path.Combine(root, "local"),
+    Home = Path.Combine(root, "home"), Launcher = Environment.ProcessPath, LocalAppData = Path.Combine(root, "local"),
     Trash = Path.Combine(root, "trash"),
 };
 var fake = new FakeChatGPT(layout);
@@ -37,7 +37,7 @@ try
     Console.WriteLine("Reading");
     var snap = manager.Snapshot();
     Check(snap.Main.Running && snap.Main.SignIn?.Email == "me@example.com", "main is running, signed in to me@example.com");
-    Check(snap.Main.SignIn?.PlanName == "Plus", "plan read from the ID token");
+    Check(snap.Main.SignIn?.PlanName == "Plus 版", "plan read from the ID token");
     Check(snap.Accounts.Count == 0 && snap.OpenCount == 1, "no extra accounts yet, one open");
 
     Console.WriteLine("Adding");
@@ -49,7 +49,7 @@ try
     Check(snap.Accounts.Single().IsOpen && !snap.Accounts.Single().IsSignedIn, "it is open at the sign-in screen");
     Check(snap.OpenCount == 2 && fake.MainRunning, "the main ChatGPT keeps running next to it");
     Check(File.ReadAllText(layout.AccountsFile).Contains("\"name\": \"Work\""), "accounts.json has its name");
-    Throws(() => manager.Add("work"), "already called", "a second “work” is refused");
+    Throws(() => manager.Add("work"), "已有账号", "a second “work” is refused");
 
     Fake.SignIn(layout.CodexHome(work), "me@work.example", "user-work", "ws-team", "team");
     snap = manager.Snapshot();
@@ -60,10 +60,10 @@ try
     snap = manager.Snapshot();
     var second = snap.Accounts[1];
     Check(second.DisplayName == "me@example.com", "an unnamed account shows its email");
-    Check(second.SameAs == "the main ChatGPT", "signing in to the main account again is flagged");
+    Check(second.SameAs == "主账号", "signing in to the main account again is flagged");
     Check(manager.Find("2").Id == unnamed.Id && manager.Find("ME@WORK.EXAMPLE").Id == work.Id && manager.Find("work").Id == work.Id,
         "found by number, email and name");
-    Throws(() => manager.Find("nobody"), "No account matches", "an unknown account is refused");
+    Throws(() => manager.Find("nobody@example.invalid"), "未找到", "an unknown account is refused");
 
     Console.WriteLine("Opening and closing");
     int launches = fake.Launches.Count, raised = fake.Raised.Count;
@@ -71,28 +71,74 @@ try
     Check(fake.Raised.Count == raised + 1 && fake.Launches.Count == launches + 1 && fake.Running.Count == 2,
         "opening an open account raises it and hands a start to it, without a second copy");
     Check(fake.Launches.Last().CodexHome == layout.CodexHome(work), "…on its own CODEX_HOME");
-    Check(manager.Close("Work").Contains("Closed"), "closing it");
+    Check(manager.Close("Work").Contains("已关闭"), "closing it");
     Check(!manager.Snapshot().Accounts[0].IsOpen && fake.MainRunning, "it is closed, the main ChatGPT still runs");
     Check(manager.Snapshot().Accounts[0].IsSignedIn, "and stays signed in");
-    Check(manager.Close("Work").Contains("isn't open"), "closing it again says so");
+    Check(manager.Close("Work").Contains("尚未打开"), "closing it again says so");
 
     manager.Close("2");
     fake.MainRunning = false;
     string all = manager.OpenAll();
     snap = manager.Snapshot();
     Check(snap.OpenCount == 3 && fake.MainRunning, $"Open All opens the main ChatGPT and both accounts ({all})");
-    Check(manager.OpenAll().Contains("already open"), "Open All again has nothing to do");
+    Check(manager.OpenAll().Contains("都已打开"), "Open All again has nothing to do");
 
     fake.Stuck.Add(layout.DataFolder(unnamed));
-    Throws(() => manager.CloseAll(), "didn't quit", "a copy that doesn't quit is reported");
+    Throws(() => manager.CloseAll(), "未能退出", "a copy that doesn't quit is reported");
     fake.Stuck.Clear();
     manager.CloseAll();
     snap = manager.Snapshot();
     Check(snap.OpenCount == 1 && snap.Main.Running, "Close All leaves only the main ChatGPT");
 
     fake.FailToStart = true;
-    Throws(() => manager.Open("Work"), "didn't start", "a copy that never shows is reported");
+    Throws(() => manager.Open("Work"), "未能启动", "a copy that never shows is reported");
     fake.FailToStart = false;
+
+    Console.WriteLine("Switching in the original workspace");
+    var marker = Path.Combine(layout.MainCodexHome, "workspace-marker.txt");
+    File.WriteAllText(marker, "keep");
+    void Switch(string id)
+    {
+        var before = manager.Snapshot();
+        manager.Switch(before.Accounts.Single(a => a.Id == id), before.Main.SignIn!.Identity, null, _ => { });
+    }
+    var launchInfo = new SystemChatGPTControl(layout).MainLaunchInfo();
+    Check(launchInfo.Environment["CODEX_HOME"] == layout.MainCodexHome &&
+          !launchInfo.Environment.ContainsKey("CODEX_ELECTRON_USER_DATA_PATH") && launchInfo.ArgumentList.Count == 0,
+          "the main launch reuses the original home without a separate window directory");
+
+    fake.AllowMainQuit = true;
+    using (var held = new FileStream(Path.Combine(layout.MainCodexHome, "auth.json.lock"),
+                                     FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+    {
+        var release = Task.Run(() => { Thread.Sleep(350); held.Dispose(); });
+        Switch(work.Id);
+        Check(release.IsCompleted || release.Wait(100), "the switch waits for a temporary login lock");
+    }
+    Check(fake.MainRunning && manager.MainState().SignIn?.Email == "me@work.example", "work login now uses main");
+    Check(!File.Exists(Path.Combine(layout.CodexHome(work), "auth.json")), "no duplicate login in the old slot");
+    Switch(AccountManager.Original);
+    Check(manager.MainState().SignIn?.Email == "me@example.com" &&
+          SignIn.Read(layout.CodexHome(work))?.Email == "me@work.example", "the original login can be restored");
+
+    fake.FailNextMainLaunch = true;
+    Throws(() => Switch(work.Id), "测试启动失败", "a failed launch is reported");
+    Check(fake.MainRunning && manager.MainState().SignIn?.Email == "me@example.com" &&
+          SignIn.Read(layout.CodexHome(work))?.Email == "me@work.example", "a failed launch restores both logins");
+    fake.AllowMainQuit = false;
+
+    fake.MainRunning = false;
+    var journal = Path.Combine(layout.Home, "pending-switch.json");
+    var originalSlot = Path.Combine(layout.Home, AccountManager.Original, "codex", "auth.json");
+    var mainFile = Path.Combine(layout.MainCodexHome, "auth.json");
+    var workFile = Path.Combine(layout.CodexHome(work), "auth.json");
+    Files.WriteJson(new JsonObject { ["From"] = AccountManager.Original, ["To"] = work.Id }, journal);
+    File.Replace(workFile, mainFile, originalSlot);
+    manager.RecoverIfNeeded();
+    Check(!File.Exists(journal) && manager.MainState().SignIn?.Email == "me@example.com" &&
+          SignIn.Read(layout.CodexHome(work))?.Email == "me@work.example", "recover an interrupted switch");
+    Check(File.ReadAllText(marker) == "keep", "workspace contents are unchanged");
+    fake.MainRunning = true;
 
     Console.WriteLine("The browser extension");
     string mainHost = Path.Combine(layout.MainCodexHome, @"plugins\cache\chrome\extension-host.exe");
@@ -106,7 +152,7 @@ try
     Fake.WriteHostRegistry(BrowserExtension.SharedRegistry(layout), (layout.MainCodexHome, mainHost), (layout.CodexHome(work), workHost));
     Check(BrowserExtension.IsWithMain(layout) == false, "an account's copy took the extension over");
     var changes = manager.KeepBrowserExtensionWithMain();
-    Check(changes.Count == 1 && changes[0].Contains("1 browser manifest") && changes[0].Contains("1 account entry"), $"fixed: {changes.FirstOrDefault()}");
+    Check(changes.Count == 1 && changes[0].Contains("1 份浏览器配置") && changes[0].Contains("1 个账号条目"), $"fixed: {changes.FirstOrDefault()}");
     var fixedManifest = Files.ReadJson(manifest)!;
     Check(fixedManifest["path"]!.GetValue<string>() == mainHost && fixedManifest["allowed_origins"] is JsonArray, "the manifest points at the main host again, the rest kept");
     var shared = Files.ReadJson(BrowserExtension.SharedRegistry(layout))!["entries"]!.AsArray();
@@ -123,16 +169,16 @@ try
     manager.Rename("me@example.com", "Personal again");
     Check(manager.Snapshot().Accounts[1].DisplayName == "Personal again", "renamed");
     manager.Open("Work");
-    Throws(() => manager.Remove("Work"), "is open", "an open account can't be removed");
+    Throws(() => manager.Remove("Work"), "正在运行", "an open account can't be removed");
     manager.Close("Work");
     manager.Remove("Work");
     Check(!Directory.Exists(layout.Folder(work)) && Directory.EnumerateDirectories(layout.Trash!).Any(d => Path.GetFileName(d).StartsWith(work.Id)),
         "its folder went to the trash");
     Check(manager.Snapshot().Accounts.Count == 1 && Directory.Exists(layout.MainCodexHome), "the other account and the main ChatGPT are untouched");
-    Check(File.ReadAllText(layout.LogFile).Contains("Removed “Work”"), "the activity log records it");
+    Check(File.ReadAllText(layout.LogFile).Contains("已移除“Work”"), "the activity log records it");
 
     using (new FileStream(layout.LockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-        Throws(() => manager.Add("Busy"), "already running", "a change while another runs is refused");
+        Throws(() => manager.Add("Busy"), "其他操作正在进行", "a change while another runs is refused");
 }
 finally
 {
@@ -152,7 +198,7 @@ sealed class FakeChatGPT : IChatGPTControl
     public readonly List<(string CodexHome, string Data)> Launches = new();
     public readonly List<int> Raised = new();
     public readonly HashSet<string> Stuck = new(StringComparer.OrdinalIgnoreCase);
-    public bool FailToStart;
+    public bool FailToStart, AllowMainQuit, FailNextMainLaunch;
     int nextPid = 1000;
     const int MainPidValue = 999;
 
@@ -164,6 +210,7 @@ sealed class FakeChatGPT : IChatGPTControl
 
     public bool Quit(int pid, TimeSpan timeout)
     {
+        if (pid == MainPidValue && AllowMainQuit) { MainRunning = false; return true; }
         if (pid == MainPidValue) throw new InvalidOperationException("The main ChatGPT must never be quit.");
         var entry = Running.FirstOrDefault(e => e.Value == pid);
         if (entry.Key == null) return true;
@@ -172,7 +219,11 @@ sealed class FakeChatGPT : IChatGPTControl
         return true;
     }
 
-    public void LaunchMain() => MainRunning = true;
+    public void LaunchMain()
+    {
+        if (FailNextMainLaunch) { FailNextMainLaunch = false; throw new MultiException("测试启动失败"); }
+        MainRunning = true;
+    }
 
     public void LaunchAccount(string codexHome, string dataFolder)
     {

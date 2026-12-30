@@ -7,8 +7,7 @@ namespace ChatGPTMultiAccounts.Core;
 ///
 /// ChatGPT keeps its sign-in in <c>&lt;CODEX_HOME&gt;\auth.json</c>: the OAuth tokens and the ID token that names
 /// the account. Only the ID token's public claims (email, name, plan, workspace) are read here. The tokens are never
-/// copied, sent anywhere or shown, and every copy of ChatGPT signs in on its own, so no two copies ever share (and
-/// fight over) one set of tokens.</summary>
+/// displayed or sent by the switcher. A confirmed main-space switch moves the file while both apps are closed.</summary>
 public sealed record SignIn(string Mode = "chatgpt", string? Email = null, string? Name = null, string? Plan = null,
                             string? UserId = null, string? WorkspaceId = null)
 {
@@ -20,14 +19,18 @@ public sealed record SignIn(string Mode = "chatgpt", string? Email = null, strin
     {
         get
         {
-            if (Mode != "chatgpt") return "API key";
+            if (Mode != "chatgpt") return "API 密钥";
             if (string.IsNullOrEmpty(Plan)) return null;
-            return char.ToUpperInvariant(Plan[0]) + Plan[1..];
+            return Plan.ToLowerInvariant() switch {
+                "free" => "免费版", "plus" => "Plus 版", "pro" => "Pro 版", "team" => "团队版",
+                "enterprise" => "企业版", "business" => "商业版", "edu" => "教育版", "go" => "Go 版",
+                _ => char.ToUpperInvariant(Plan[0]) + Plan[1..]
+            };
         }
     }
 
     /// <summary>The email, or what else names the sign-in.</summary>
-    public string Label => Email ?? Name ?? (Mode == "apikey" ? "an API key" : "a ChatGPT account");
+    public string Label => Email ?? Name ?? (Mode == "apikey" ? "API 密钥" : "ChatGPT 账号");
 
     public const string File = "auth.json";
     const string AuthClaims = "https://api.openai.com/auth";

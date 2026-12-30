@@ -33,7 +33,7 @@ public interface IChatGPTControl
 /// <c>CODEX_HOME</c>, <c>CODEX_ELECTRON_USER_DATA_PATH</c> and Chromium's <c>--user-data-dir</c>, so the main
 /// ChatGPT is the copy started without <c>--user-data-dir</c>, and an account's copy is the one whose switch names
 /// that account's folder.</summary>
-public sealed class SystemChatGPTControl : IChatGPTControl
+public sealed partial class SystemChatGPTControl : IChatGPTControl
 {
     readonly Layout layout;
     readonly string mainData;
@@ -113,30 +113,49 @@ public sealed class SystemChatGPTControl : IChatGPTControl
     {
         var target = Processes(fresh: true).FirstOrDefault(p => p.Pid == pid);
         if (target == null) return true;
-        bool isMain = target.IsMainIn(mainData);
+        if(target.IsHelper)return false;
+        // Only wait for processes belonging to this window, never unrelated windows or VS Code.
+        var linked=new HashSet<int>{pid};
+        using(var q=new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId FROM Win32_Process WHERE Name='codex.exe' OR Name='ChatGPT.exe'"))
+        using(var items=q.Get()){
+            var tree=new List<(int Child,int Parent)>();
+            foreach(ManagementObject row in items)using(row)tree.Add((Convert.ToInt32(row["ProcessId"]),Convert.ToInt32(row["ParentProcessId"])));
+            int count;
+            do{count=linked.Count;foreach(var child in tree)if(linked.Contains(child.Parent))linked.Add(child.Child);}while(count!=linked.Count);
+        }
         // Chromium quits like File > Exit when Windows says the session ends for this app. Closing the window would
         // only hide ChatGPT in the notification area.
         var windows = Native.TopLevelWindows(pid).Where(h => Native.ClassName(h) == "Chrome_WidgetWin_1").ToList();
-        if (windows.Count == 0) return false;
-        foreach (var h in windows)
-            Native.SendMessageTimeout(h, Native.WM_QUERYENDSESSION, IntPtr.Zero, (IntPtr)Native.ENDSESSION_CLOSEAPP, Native.SMTO_ABORTIFHUNG, 5000, out _);
-        foreach (var h in windows)
-            Native.SendMessageTimeout(h, Native.WM_ENDSESSION, (IntPtr)1, (IntPtr)Native.ENDSESSION_CLOSEAPP, Native.SMTO_ABORTIFHUNG, 5000, out _);
+        if(windows.Count==0)return !Processes(true).Any(p=>p.Pid==pid);
+        var queried=new List<IntPtr>();
+        foreach(var h in windows)
+        {
+            if(!Native.IsWindow(h))continue;
+            var delivered=Native.SendMessageTimeout(h,Native.WM_QUERYENDSESSION,IntPtr.Zero,(IntPtr)Native.ENDSESSION_CLOSEAPP,Native.SMTO_ABORTIFHUNG,5000,out var ok);
+            if(delivered==IntPtr.Zero || ok==IntPtr.Zero)
+            {
+                if(!Native.IsWindow(h))continue;
+                foreach(var prev in queried)Native.SendMessageTimeout(prev,Native.WM_ENDSESSION,IntPtr.Zero,(IntPtr)Native.ENDSESSION_CLOSEAPP,Native.SMTO_ABORTIFHUNG,1500,out _);
+                return false;
+            }
+            queried.Add(h);
+        }
+        foreach(var h in queried)
+            if(Native.IsWindow(h))Native.SendMessageTimeout(h, Native.WM_ENDSESSION, (IntPtr)1, (IntPtr)Native.ENDSESSION_CLOSEAPP, Native.SMTO_ABORTIFHUNG, 5000, out _);
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
-            var all = Processes(fresh: true);
-            bool alive = all.Any(p => p.Pid == pid);
-            // Its helpers (GPU, network, renderers) name the same folder; wait for them too.
-            bool helpers = all.Any(p => p.IsHelper && (isMain ? p.IsMainIn(mainData)
-                : target.DataFolder!.Equals(p.DataFolder, StringComparison.OrdinalIgnoreCase)));
-            if (!alive && !helpers) return true;
+            linked.RemoveWhere(id=>{
+                try{using var proc=Process.GetProcessById(id);return proc.HasExited;}
+                catch(ArgumentException){return true;}
+            });
+            if(linked.Count==0){Invalidate();return true;}
             Thread.Sleep(300);
         }
         return false;
     }
 
-    public void LaunchMain() => Start(LaunchInfo());
+    public void LaunchMain() => Start(MainLaunchInfo());
 
     public void LaunchAccount(string codexHome, string dataFolder)
     {
@@ -175,14 +194,14 @@ public sealed class SystemChatGPTControl : IChatGPTControl
 
     string Launcher()
     {
-        if (!Installed) throw new MultiException("ChatGPT for Windows isn't installed. Install the ChatGPT desktop app from the Microsoft Store (chatgpt.com/download) and open it once.");
+        if (!Installed) throw new MultiException("未找到 Windows 版 ChatGPT。请从微软商店安装 ChatGPT 桌面版（chatgpt.com/download），并启动一次。");
         return layout.Launcher!;
     }
 
     void Start(ProcessStartInfo info)
     {
         try { using var _ = Process.Start(info); }
-        catch (Exception e) { throw new MultiException($"Couldn't open ChatGPT: {e.Message}"); }
+        catch (Exception e) { throw new MultiException($"无法打开 ChatGPT。{e.Message}"); }
         lock (gate) cache = null;
     }
 }
@@ -197,6 +216,7 @@ static class Native
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);

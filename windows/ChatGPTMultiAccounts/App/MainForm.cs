@@ -9,10 +9,10 @@ sealed class MainForm : Form
     readonly AppModel model;
     readonly Label headline = new() { AutoSize = true, Font = Theme.Title, ForeColor = Theme.Text };
     readonly Label subheadline = new() { AutoSize = true, ForeColor = Theme.Secondary };
-    readonly Button closeAllButton = new() { Text = "Close All" };
-    readonly Button openAllButton = new() { Text = "Open All" };
-    readonly Button addButton = new() { Text = "+  Add Account" };
-    readonly Button settingsButton = new() { Text = "Settings" };
+    readonly Button closeAllButton = new() { Text = "关闭其他" };
+    readonly Button openAllButton = new() { Text = "独立多开" };
+    readonly Button addButton = new() { Text = "＋ 添加账号" };
+    readonly Button settingsButton = new() { Text = "设置" };
     readonly FlowLayoutPanel list = new()
     {
         Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
@@ -28,14 +28,14 @@ sealed class MainForm : Form
     public MainForm(AppModel model, bool startHidden, bool live = true)
     {
         this.model = model;
-        Text = "ChatGPT Multi-Accounts";
+        Text = "Codex 切号器";
         Icon = Theme.AppIcon();
-        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleMode = AutoScaleMode.None;
         Font = Theme.Body;
         BackColor = Theme.Window;
         ForeColor = Theme.Text;
-        ClientSize = new Size(820, 580);
-        MinimumSize = new Size(700, 440);
+        ClientSize = new Size(820, 510);
+        MinimumSize = new Size(760, 440);
         StartPosition = FormStartPosition.CenterScreen;
         Prompt.Owner = this;
 
@@ -43,9 +43,9 @@ sealed class MainForm : Form
         Controls.Add(BuildHeader());
 
         tray.Icon = Theme.AppIcon();
-        tray.Text = "ChatGPT Multi-Accounts";
+        tray.Text = "Codex 切号器";
         tray.Visible = live;
-        tray.ContextMenuStrip = new ContextMenuStrip();
+        tray.ContextMenuStrip = new ContextMenuStrip { Font = Theme.Body };
         tray.ContextMenuStrip.Opening += (_, e) => { BuildTrayMenu(tray.ContextMenuStrip); e.Cancel = false; };
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
 
@@ -61,6 +61,8 @@ sealed class MainForm : Form
             sizeTimer.Start();
             if (startHidden) BeginInvoke(Hide);
         };
+        if (DeviceDpi != 96) Scale(new SizeF(DeviceDpi/96f,DeviceDpi/96f));
+        subheadline.Height=Theme.Body.Height+4;
         Render();
     }
 
@@ -68,23 +70,27 @@ sealed class MainForm : Form
     {
         var header = new TableLayoutPanel
         {
-            Dock = DockStyle.Top, Height = 84, ColumnCount = 6, RowCount = 1, Padding = new Padding(20, 16, 20, 12),
+            Dock = DockStyle.Top, Height = 88, ColumnCount = 6, RowCount = 1, Padding = new Padding(20, 16, 20, 12),
             BackColor = Theme.Card,
         };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (int i = 0; i < 4; i++) header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var icon = new PictureBox { Image = new Icon(Theme.AppIcon(), 48, 48).ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(48, 48), Margin = new Padding(0, 2, 12, 0) };
-        var titles = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 0) };
+        var titles = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, AutoSize = false, WrapContents = false, Margin = new Padding(0, 2, 0, 0) };
         titles.Controls.Add(headline);
         titles.Controls.Add(subheadline);
+        subheadline.AutoSize = false;
+        subheadline.AutoEllipsis = true;
+        subheadline.Height = Theme.Body.Height + 4;
+        titles.Resize += (_, _) => subheadline.Width = Math.Max(1, titles.ClientSize.Width - 6);
         foreach (var b in new[] { closeAllButton, openAllButton, addButton, settingsButton })
         {
             Theme.StyleButton(b, prominent: b == addButton);
             b.Margin = new Padding(8, 10, 0, 0);
         }
-        tips.SetToolTip(closeAllButton, "Quit every account's window. The main ChatGPT keeps running.");
-        tips.SetToolTip(openAllButton, "Open every signed-in account, each in its own ChatGPT window, and the main ChatGPT.");
+        tips.SetToolTip(closeAllButton, "关闭其他账号的窗口，主窗口保持运行。");
+        tips.SetToolTip(openAllButton, "打开主窗口和所有已登录账号的独立窗口。");
         closeAllButton.Click += (_, _) => model.CloseAll();
         openAllButton.Click += (_, _) => model.OpenAll();
         addButton.Click += (_, _) => model.Add();
@@ -104,7 +110,9 @@ sealed class MainForm : Form
     {
         bool idle = model.Busy == null;
         headline.Text = model.Headline;
-        subheadline.Text = model.Subheadline;
+        subheadline.Text = model.Snapshot is { } state && state.Main.Installed
+            ? $"共 {state.Accounts.Count + 1} 个账号　·　{state.Accounts.Count + 1 - state.OpenCount} 个未打开"
+            : model.Subheadline;
         closeAllButton.Visible = model.Snapshot?.OpenAccounts.Count > 0;
         closeAllButton.Enabled = idle;
         openAllButton.Enabled = idle && model.CanOpenAll;
@@ -113,7 +121,7 @@ sealed class MainForm : Form
 
         string signature = string.Join("|", new object?[]
         {
-            model.Busy, model.Problem, model.Snapshot == null,
+            model.Busy, model.Problem, model.Snapshot == null, model.Space,
             model.Snapshot?.Main,
             string.Join(";", model.Statuses.Select(s => $"{s.Id},{s.Account.Name},{s.Pid},{s.SignIn},{s.SameAs},{(model.Sizes.TryGetValue(s.Id, out var z) ? z : -1)}")),
         });
@@ -126,16 +134,16 @@ sealed class MainForm : Form
         foreach (var c in old) c.Dispose();
         int width = ListWidth();
 
-        void Add(Control c) { c.Width = width; c.Margin = new Padding(0, 0, 0, 10); list.Controls.Add(c); }
+        void Add(Control c) { if(DeviceDpi!=96 && c is not Label) c.Scale(new SizeF(DeviceDpi/96f,DeviceDpi/96f)); c.Width = width; c.Margin = new Padding(0, 0, 0, 10); list.Controls.Add(c); }
 
         if (model.Problem != null) Add(new Banner(Theme.Orange, model.Problem));
         foreach (var status in model.Statuses.Where(s => s.IsOpen && !s.IsSignedIn))
-            Add(new Banner(Theme.Blue, "A new ChatGPT window is open at its sign-in screen. Sign in there with your other account; it shows here as soon as it has.",
-                ("Show Window", () => model.Open(status))));
+            Add(new Banner(Theme.Blue, "请在新窗口中登录另一个 ChatGPT 账号。登录成功后，账号会自动显示在这里。",
+                ("显示窗口", () => model.Open(status))));
         foreach (var status in model.Statuses.Where(s => s.SameAs != null))
         {
-            var buttons = status.IsOpen ? new[] { ("Show Window", (Action)(() => model.Open(status))) } : Array.Empty<(string, Action)>();
-            Add(new Banner(Theme.Orange, $"“{status.DisplayName}” is signed in to the same ChatGPT account as {status.SameAs}. To use another account there, log out in its window and sign in with the other one.", buttons));
+            var buttons = status.IsOpen ? new[] { ("显示窗口", (Action)(() => model.Open(status))) } : Array.Empty<(string, Action)>();
+            Add(new Banner(Theme.Orange, $"“{status.DisplayName}”和{status.SameAs}登录了同一个 ChatGPT 账号。如需切换，请在“{status.DisplayName}”窗口退出后登录其他账号。", buttons));
         }
         if (model.Busy != null) Add(new Banner(Theme.Accent, "⏳  " + model.Busy));
 
@@ -145,9 +153,16 @@ sealed class MainForm : Form
             if (snapshot.Accounts.Count == 0) Add(new EmptyState(model));
         }
         foreach (var status in model.Statuses) Add(AccountCard(status));
+        if(model.Space.Tasks>=0)
+        {
+            var space=new Card("本地","本地记录",new List<(string,Color)>(),model.Space.Label,null,false);
+            if(model.Space.Recent!=null)space.AddButton("打开最近任务",model.OpenRecent,enabled:idle&&model.Installed);
+            space.AddButton("查看目录",model.ShowMainFolder,enabled:idle);
+            Add(space);
+        }
         Add(new Label
         {
-            Text = "Every account runs in its own ChatGPT window, with its own sign-in, chats and settings, all at the same time. Nothing is swapped or signed out, and the main ChatGPT is never quit or changed. ChatGPT's browser extension stays with the main ChatGPT.",
+            Text = "切换账号后直接读取原工作空间。侧栏找不到旧对话时，点击“本地任务”。需要单独打开其他空间时，请用“···”菜单。",
             ForeColor = Theme.Secondary, Font = Theme.Small, AutoSize = true, MaximumSize = new Size(width, 0), Margin = new Padding(0, 4, 0, 0),
         });
         list.ResumeLayout();
@@ -161,11 +176,12 @@ sealed class MainForm : Form
             details.Add(signIn.Label);
             if (signIn.PlanName is string plan) details.Add(plan);
         }
-        else details.Add("Signed out");
-        details.Add("your usual ChatGPT, left as it is");
-        var badges = new List<(string, Color)> { ("Main", Theme.Accent), (main.Running ? "● Open" : "Not open", main.Running ? Theme.Green : Theme.Gray) };
-        var card = new Card(main.DisplayName, "Main ChatGPT", badges, string.Join(" · ", details), Theme.Accent, dim: false);
-        card.AddButton(main.Running ? "Show" : "Open", model.OpenMain, enabled: model.Busy == null && main.Installed);
+        else details.Add("未登录");
+
+        var badges = new List<(string, Color)> { ("当前账号", Theme.Accent), (main.Running ? "● 运行中" : "未打开", main.Running ? Theme.Green : Theme.Gray) };
+        var card = new Card(main.DisplayName, "原工作空间", badges, string.Join(" · ", details), Theme.Accent, dim: false);
+        card.AddButton("本地任务",()=>model.ContinueTask(),enabled:model.Busy==null && main.Installed);
+        card.AddButton(main.Running ? "显示" : "打开", model.OpenMain, enabled: model.Busy == null && main.Installed);
         return card;
     }
 
@@ -175,40 +191,47 @@ sealed class MainForm : Form
         {
             (status.IsOpen, status.IsSignedIn) switch
             {
-                (true, true) => ("● Open", Theme.Green),
-                (true, false) => ("● Signing in", Theme.Blue),
-                (false, true) => ("Closed", Theme.Gray),
-                _ => ("Not signed in", Theme.Orange),
+                (true, true) => ("独立运行", Theme.Green),
+                (true, false) => ("● 登录中", Theme.Blue),
+                (false, true) => ("可切换", Theme.Gray),
+                _ => ("未登录", Theme.Orange),
             },
         };
-        if (status.SameAs != null) badges.Add((status.SameAs == "the main ChatGPT" ? "Same as main" : "Duplicate", Theme.Orange));
+        if (status.SameAs != null) badges.Add((status.SameAs == "主账号" ? "与主账号相同" : "重复登录", Theme.Orange));
 
         var details = new List<string>();
         if (status.SignIn is { } signIn)
         {
             if (status.Account.Name != null) details.Add(signIn.Label);
+            if(status.Id==AccountManager.Original)details.Add("原主账号");
             if (signIn.PlanName is string plan) details.Add(plan);
         }
-        else details.Add(status.IsOpen ? "Sign in with your other account in its ChatGPT window" : "Open it to sign in");
+        else details.Add(status.IsOpen ? "请在该窗口登录另一个账号" : "打开窗口后登录");
         if (model.Sizes.TryGetValue(status.Id, out long size)) details.Add(Files.FormatSize(size));
 
         var card = new Card(status.DisplayName, status.DisplayName, badges, string.Join(" · ", details),
             status.IsOpen ? Theme.Green : null, dim: !status.IsOpen);
         bool idle = model.Busy == null;
-        if (status.IsOpen)
+        if(status.IsSignedIn && status.SameAs!="主账号") card.AddButton("切换账号",()=>model.DirectSwitch(status),prominent:true,enabled:idle && model.Installed);
+        else if (status.IsOpen)
         {
-            card.AddButton("Show", () => model.Open(status), enabled: idle);
-            card.AddButton("Close", () => model.Close(status), enabled: idle);
+            card.AddButton("显示", () => model.Open(status), enabled: idle);
+            card.AddButton("关闭", () => model.Close(status), enabled: idle);
         }
         else
         {
-            card.AddButton(status.IsSignedIn ? "Open" : "Open to Sign In", () => model.Open(status), prominent: true, enabled: idle);
+            card.AddButton(status.IsSignedIn ? "独立打开" : "打开并登录", () => model.Open(status), prominent: true, enabled: idle);
         }
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Rename…", null, (_, _) => model.Rename(status));
-        menu.Items.Add(new ToolStripMenuItem("Show Folder in File Explorer", null, (_, _) => model.ShowFolder(status)) { Enabled = Directory.Exists(status.Folder) });
+        var menu = new ContextMenuStrip { Font = Theme.Body };
+        if(status.IsSignedIn && status.SameAs!="主账号")menu.Items.Add("选择任务并切换…",null,(_,_)=>model.ContinueTask(status));
+        if(status.Id==AccountManager.Original){if(menu.Items.Count>0)card.AddMenu(menu,enabled:idle);return card;}
+        menu.Items.Add(status.IsOpen?"显示独立窗口":"打开独立空间",null,(_,_)=>model.Open(status));
+        if(status.IsOpen)menu.Items.Add("关闭独立窗口",null,(_,_)=>model.Close(status));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Remove…", null, (_, _) => model.Remove(status)) { Enabled = !status.IsOpen });
+        menu.Items.Add("重命名…", null, (_, _) => model.Rename(status));
+        menu.Items.Add(new ToolStripMenuItem("打开所在文件夹", null, (_, _) => model.ShowFolder(status)) { Enabled = Directory.Exists(status.Folder) });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("移除账号…", null, (_, _) => model.Remove(status)) { Enabled = !status.IsOpen });
         card.AddMenu(menu, enabled: idle);
         return card;
     }
@@ -245,6 +268,7 @@ sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if(model.Busy!=null && e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();return;}
         if (!quitting && model.Settings.KeepInTray && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -257,6 +281,7 @@ sealed class MainForm : Form
 
     public void Quit()
     {
+        if(model.Busy!=null)return;
         quitting = true;
         tray.Visible = false;
         Application.Exit();
@@ -271,32 +296,33 @@ sealed class MainForm : Form
         menu.Items.Add(new ToolStripMenuItem(model.Busy ?? model.Headline) { Enabled = false });
         if (model.Busy == null && model.Subheadline.Length > 0) menu.Items.Add(new ToolStripMenuItem(model.Subheadline) { Enabled = false });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Open ChatGPT Multi-Accounts…", null, (_, _) => ShowWindow()) { Font = new Font(menu.Font, FontStyle.Bold) });
+        menu.Items.Add(new ToolStripMenuItem("打开切号器…", null, (_, _) => ShowWindow()) { Font = new Font(menu.Font, FontStyle.Bold) });
         menu.Items.Add(new ToolStripSeparator());
 
         if (model.Snapshot?.Main is { } main)
-            menu.Items.Add(new ToolStripMenuItem($"Main ChatGPT — {main.SignIn?.Email ?? "signed out"}", null, (_, _) => model.OpenMain())
+            menu.Items.Add(new ToolStripMenuItem($"当前账号　{main.SignIn?.Email ?? "未登录"}", null, (_, _) => model.OpenMain())
                 { Checked = main.Running, Enabled = idle && main.Installed });
+        menu.Items.Add(new ToolStripMenuItem("接续主空间任务…",null,(_,_)=>model.ContinueTask()){Enabled=idle});
         foreach (var status in model.Statuses)
         {
-            string title = status.DisplayName + (status.IsSignedIn ? "" : status.IsOpen ? "  (signing in)" : "  (not signed in)");
+            string title = status.DisplayName + (status.IsSignedIn ? "" : status.IsOpen ? "（登录中）" : "（未登录）");
             var s = status;
-            menu.Items.Add(new ToolStripMenuItem(title, null, (_, _) => model.Open(s)) { Checked = status.IsOpen, Enabled = idle });
+            menu.Items.Add(new ToolStripMenuItem((s.IsSignedIn?"切换账号　":"登录　")+title, null, (_, _) => model.SelectAccount(s)) { Enabled = idle });
         }
         var open = model.Statuses.Where(s => s.IsOpen).ToList();
         if (open.Count > 0)
         {
-            var close = new ToolStripMenuItem("Close") { Enabled = idle };
+            var close = new ToolStripMenuItem("关闭窗口") { Enabled = idle };
             foreach (var s in open) close.DropDownItems.Add(s.DisplayName, null, (_, _) => model.Close(s));
             menu.Items.Add(close);
         }
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Open All Accounts", null, (_, _) => model.OpenAll()) { Enabled = idle && model.CanOpenAll });
-        menu.Items.Add(new ToolStripMenuItem("Close All Accounts", null, (_, _) => model.CloseAll()) { Enabled = idle && open.Count > 0 });
-        menu.Items.Add(new ToolStripMenuItem("Add Account…", null, (_, _) => model.Add()) { Enabled = idle && model.Installed });
+        menu.Items.Add(new ToolStripMenuItem("多开独立窗口", null, (_, _) => model.OpenAll()) { Enabled = idle && model.CanOpenAll });
+        menu.Items.Add(new ToolStripMenuItem("关闭其他账号窗口", null, (_, _) => model.CloseAll()) { Enabled = idle && open.Count > 0 });
+        menu.Items.Add(new ToolStripMenuItem("添加账号…", null, (_, _) => model.Add()) { Enabled = idle && model.Installed });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Settings…", null, (_, _) => { ShowWindow(); ShowSettings(); });
-        menu.Items.Add("Quit ChatGPT Multi-Accounts", null, (_, _) => Quit());
+        menu.Items.Add("设置…", null, (_, _) => { ShowWindow(); ShowSettings(); });
+        menu.Items.Add("退出切号器", null, (_, _) => Quit());
     }
 }
 
@@ -351,13 +377,13 @@ sealed class EmptyState : Panel
         DoubleBuffered = true;
         Padding = new Padding(18, 16, 18, 16);
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Color.Transparent };
-        var title = new Label { Text = "Use another ChatGPT account at the same time", Font = Theme.Heading, AutoSize = true, ForeColor = Theme.Text, Margin = new Padding(0, 0, 0, 6) };
+        var title = new Label { Text = "换账号，接着做原来的任务", Font = Theme.Heading, AutoSize = true, ForeColor = Theme.Text, Margin = new Padding(0, 0, 0, 6) };
         var text = new Label
         {
-            Text = "Add an account and it opens in its own ChatGPT window, next to the main one. Sign in once; after that both stay signed in and run side by side: chat in one while a task runs in the other. Add as many accounts as you like and open them all with one click.",
+            Text = "在独立窗口登录其他账号后，点击“切换账号”，直接回到原工作空间。",
             AutoSize = true, ForeColor = Theme.Secondary, Margin = new Padding(0, 0, 0, 10),
         };
-        var add = new Button { Text = "Add Account…", Enabled = model.Busy == null && model.Installed };
+        var add = new Button { Text = "添加账号…", Enabled = model.Busy == null && model.Installed };
         Theme.StyleButton(add, prominent: add.Enabled);
         add.Click += (_, _) => model.Add();
         layout.Controls.Add(title);
@@ -461,10 +487,10 @@ sealed class Card : Panel
             .Where(w => !string.IsNullOrEmpty(w)).Select(w => char.ToUpperInvariant(w![0])));
         int index = avatarName.ToLowerInvariant().Aggregate(5381, (acc, c) => (acc * 33 + c) % 1_000_003) % AvatarColors.Length;
         var color = dim ? Theme.Tint(AvatarColors[index], 0.55) : AvatarColors[index];
-        var circle = new Rectangle(16, (Height - 42) / 2, 42, 42);
+        int d = 42*DeviceDpi/96; var circle = new Rectangle(16*DeviceDpi/96, (Height - d) / 2, d, d);
         using (var brush = new LinearGradientBrush(circle, ControlPaint.Light(color, 0.2f), color, 90f))
             g.FillEllipse(brush, circle);
-        using var font = new Font("Segoe UI Semibold", 11.5f);
+        using var font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
         TextRenderer.DrawText(g, initials.Length == 0 ? "?" : initials, font, circle, Color.White,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
@@ -499,7 +525,7 @@ sealed class Pill : Control
         SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
         BackColor = Color.Transparent;
         var size = TextRenderer.MeasureText(text, Font);
-        Size = new Size(size.Width + 14, size.Height + 4);
+        Size = new Size((size.Width * 96 / DeviceDpi) + 14, (size.Height * 96 / DeviceDpi) + 4);
     }
 
     protected override void OnPaint(PaintEventArgs e)

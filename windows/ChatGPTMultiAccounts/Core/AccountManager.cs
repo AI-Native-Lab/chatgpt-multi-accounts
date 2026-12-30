@@ -10,14 +10,14 @@ public sealed record AccountStatus(Account Account, int Number, int? Pid, SignIn
     public bool IsOpen => Pid != null;
     public bool IsSignedIn => SignIn != null;
     /// <summary>The chosen name, else the email it signed in with.</summary>
-    public string DisplayName => Account.Name ?? SignIn?.Email ?? $"New account {Number}";
+    public string DisplayName => Account.Name ?? SignIn?.Email ?? $"新账号 {Number}";
 }
 
 /// <summary>The main ChatGPT: whether it runs and who it is signed in to.</summary>
 public sealed record MainState(int? Pid, SignIn? SignIn, bool Installed)
 {
     public bool Running => Pid != null;
-    public string DisplayName => SignIn?.Email ?? "Main ChatGPT";
+    public string DisplayName => SignIn?.Email ?? "ChatGPT 主窗口";
 }
 
 public sealed record Snapshot(MainState Main, List<AccountStatus> Accounts)
@@ -26,17 +26,10 @@ public sealed record Snapshot(MainState Main, List<AccountStatus> Accounts)
     public int OpenCount => (Main.Running ? 1 : 0) + Accounts.Count(a => a.IsOpen);
     public List<AccountStatus> OpenAccounts => Accounts.Where(a => a.IsOpen).ToList();
     /// <summary>Accounts that can be opened with one click: signed in, and not open yet.</summary>
-    public List<AccountStatus> ReadyToOpen => Accounts.Where(a => a.IsSignedIn && !a.IsOpen).ToList();
+    public List<AccountStatus> ReadyToOpen => Accounts.Where(a => a.IsSignedIn && !a.IsOpen && a.Id!=AccountManager.Original).ToList();
 }
 
-/// <summary>Adds, opens and closes ChatGPT accounts, each in its own copy of ChatGPT, all at the same time.
-///
-/// Rules that keep every sign-in and the main ChatGPT safe:
-/// - The main ChatGPT's folders are only read, and the main ChatGPT is never quit or restarted.
-/// - Each account signs in once, in its own copy of ChatGPT, on its own folders. Sign-ins are never copied between
-///   folders, so no two copies ever share (and fight over) one set of tokens.
-/// - Nothing is force-quit: closing an account is like Windows signing out of it. Nothing is sent to OpenAI.</summary>
-public sealed class AccountManager
+public sealed partial class AccountManager
 {
     public Layout Layout { get; }
     public TimeSpan QuitTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -67,12 +60,16 @@ public sealed class AccountManager
     public Snapshot Snapshot()
     {
         var main = MainState();
-        var statuses = Accounts().Select((account, index) => new AccountStatus(account, index + 1,
+        if(File.Exists(Journal))throw new MultiException("切换暂未完成，退出 ChatGPT 后重新打开切号器即可恢复。");
+        var slot=Slot;
+        var visible=Accounts().Where(a=>SafeId(a.Id)!=slot).ToList();
+        if(slot!=Original) visible.Insert(0,new Account{Id=Original});
+        var statuses = visible.Select((account, index) => new AccountStatus(account, index + 1,
             chatgpt.PidUsing(Layout.DataFolder(account)), SignIn.Read(Layout.CodexHome(account)), Layout.Folder(account))).ToList();
         for (int i = 0; i < statuses.Count; i++)
         {
             if (statuses[i].SignIn?.Identity is not string identity) continue;
-            if (identity == main.SignIn?.Identity) statuses[i] = statuses[i] with { SameAs = "the main ChatGPT" };
+            if (identity == main.SignIn?.Identity) statuses[i] = statuses[i] with { SameAs = "主账号" };
             else if (statuses.Take(i).FirstOrDefault(s => s.SignIn?.Identity == identity) is AccountStatus earlier)
                 statuses[i] = statuses[i] with { SameAs = $"“{earlier.DisplayName}”" };
         }
@@ -83,12 +80,14 @@ public sealed class AccountManager
     public AccountStatus Find(string query)
     {
         var statuses = Snapshot().Accounts;
+        if(statuses.FirstOrDefault(s=>s.Id==query) is { } exact)return exact;
+        if (System.Text.RegularExpressions.Regex.IsMatch(query, @"\A[a-z0-9]{6}\z") || query==Original)throw new MultiException("账号列表已更新，请重试。");
         if (int.TryParse(query, out int number) && number >= 1 && number <= statuses.Count) return statuses[number - 1];
         var match = statuses.FirstOrDefault(s => new[] { s.Account.Name, s.SignIn?.Email, s.Account.Id, s.DisplayName }
             .Any(v => v != null && string.Equals(v, query, StringComparison.OrdinalIgnoreCase)));
         if (match != null) return match;
-        string names = string.Join(", ", statuses.Select(s => $"{s.Number}. {s.DisplayName}"));
-        throw new MultiException($"No account matches “{query}”. Accounts: {(names.Length == 0 ? "none yet" : names)}.");
+        string names = string.Join("、", statuses.Select(s => $"{s.Number}. {s.DisplayName}"));
+        throw new MultiException($"未找到与“{query}”匹配的账号。现有账号为{(names.Length == 0 ? "空" : names)}。");
     }
 
     public long? FolderSize(AccountStatus status) => Directory.Exists(status.Folder) ? Files.FolderSize(status.Folder) : null;
@@ -109,8 +108,8 @@ public sealed class AccountManager
         Directory.CreateDirectory(Layout.DataFolder(account));
         accounts.Add(account);
         Registry.Save(accounts, Layout.AccountsFile);
-        Log($"Added {(clean != null ? $"“{clean}”" : "a new account")} in {Layout.Folder(account)}");
-        Launch(account, clean != null ? $"“{clean}”" : "The new account");
+        Log($"已添加{(clean != null ? $"“{clean}”" : "新账号")}，保存位置为 {Layout.Folder(account)}");
+        Launch(account, clean != null ? $"“{clean}”" : "新账号");
         return account;
     });
 
@@ -118,15 +117,16 @@ public sealed class AccountManager
     public string Open(string query) => WithLock(() =>
     {
         var status = Find(query);
+        if(status.Id==Original)throw new MultiException("请用主空间切换打开原账号。");
         if (status.Pid is int pid)
         {
             BringForward(status.Account, pid);
-            return $"Brought “{status.DisplayName}” forward.";
+            return $"已显示“{status.DisplayName}”的窗口。";
         }
         Launch(status.Account, $"“{status.DisplayName}”");
         return status.IsSignedIn
-            ? $"Opened “{status.DisplayName}” in its own ChatGPT window."
-            : $"Opened “{status.DisplayName}” at ChatGPT's sign-in screen.";
+            ? $"已在独立窗口中打开“{status.DisplayName}”。"
+            : $"已打开“{status.DisplayName}”的登录页面。";
     });
 
     /// <summary>Opens every signed-in account, and the main ChatGPT, so they all run at once.</summary>
@@ -136,48 +136,48 @@ public sealed class AccountManager
         var opened = new List<string>();
         if (!snapshot.Main.Running && snapshot.Main.Installed)
         {
-            progress?.Invoke("Opening the main ChatGPT…");
-            Log("Opening the main ChatGPT");
+            progress?.Invoke("正在打开主窗口…");
+            Log("正在打开主窗口");
             chatgpt.LaunchMain();
-            opened.Add("the main ChatGPT");
+            opened.Add("主账号");
             Pause();
         }
         var ready = snapshot.ReadyToOpen;
         for (int i = 0; i < ready.Count; i++)
         {
-            progress?.Invoke($"Opening “{ready[i].DisplayName}”…");
+            progress?.Invoke($"正在打开“{ready[i].DisplayName}”…");
             Launch(ready[i].Account, $"“{ready[i].DisplayName}”");
             opened.Add($"“{ready[i].DisplayName}”");
             if (i < ready.Count - 1) Pause();
         }
-        if (opened.Count == 0) return "Every signed-in account is already open.";
-        return $"Opened {List(opened)}. {Snapshot().OpenCount} ChatGPT accounts are open at once.";
+        if (opened.Count == 0) return "所有已登录的账号都已打开。";
+        return $"已打开{List(opened)}，当前共打开 {Snapshot().OpenCount} 个账号。";
     });
 
     /// <summary>Quits an account's own ChatGPT window. Its sign-in stays in its folder.</summary>
     public string Close(string query)
     {
         var status = Find(query);
-        if (status.Pid is not int pid) return $"“{status.DisplayName}” isn't open.";
+        if (status.Pid is not int pid) return $"“{status.DisplayName}”尚未打开。";
         if (!chatgpt.Quit(pid, QuitTimeout)) throw DidNotQuit($"“{status.DisplayName}”");
-        Log($"Closed “{status.DisplayName}”");
-        return $"Closed “{status.DisplayName}”. It stays signed in, ready to open again.";
+        Log($"已关闭“{status.DisplayName}”");
+        return $"已关闭“{status.DisplayName}”，下次打开时会保持登录。";
     }
 
     /// <summary>Closes every account's window. The main ChatGPT keeps running.</summary>
     public string CloseAll(Action<string>? progress = null)
     {
         var open = Snapshot().OpenAccounts;
-        if (open.Count == 0) return "No account is open besides the main ChatGPT.";
+        if (open.Count == 0) return "只有主窗口在运行。";
         var stuck = new List<string>();
         foreach (var status in open)
         {
-            progress?.Invoke($"Closing “{status.DisplayName}”…");
+            progress?.Invoke($"正在关闭“{status.DisplayName}”…");
             if (status.Pid is int pid && !chatgpt.Quit(pid, QuitTimeout)) stuck.Add($"“{status.DisplayName}”");
         }
-        Log($"Closed {open.Count - stuck.Count} account windows");
+        Log($"已关闭 {open.Count - stuck.Count} 个账号窗口");
         if (stuck.Count > 0) throw DidNotQuit(List(stuck));
-        return $"Closed {(open.Count == 1 ? "1 account" : $"{open.Count} accounts")}. The main ChatGPT keeps running.";
+        return $"已关闭 {open.Count} 个账号窗口，主窗口保持运行。";
     }
 
     /// <summary>Brings the main ChatGPT forward, or opens it.</summary>
@@ -185,7 +185,7 @@ public sealed class AccountManager
     {
         RequireChatGPT();
         if (chatgpt.MainPid() is int pid) chatgpt.BringForward(pid);
-        else Log("Opening the main ChatGPT");
+        else Log("正在打开主窗口");
         // Starting it again hands over to the running copy, which shows its window even from the notification area.
         chatgpt.LaunchMain();
     }
@@ -214,12 +214,13 @@ public sealed class AccountManager
     public string Remove(string query) => WithLock(() =>
     {
         var status = Find(query);
-        if (status.IsOpen) throw new MultiException($"“{status.DisplayName}” is open. Close its ChatGPT window first.");
+        if(status.Id==Original)throw new MultiException("无法移除原主账号。");
+        if (status.IsOpen) throw new MultiException($"“{status.DisplayName}”正在运行，请先关闭该账号的窗口。");
         if (Directory.Exists(status.Folder)) MoveToTrash(status.Folder);
         Registry.Save(Accounts().Where(a => a.Id != status.Account.Id).ToList(), Layout.AccountsFile);
         KeepBrowserExtensionWithMain();
-        Log($"Removed “{status.DisplayName}”");
-        return $"Removed “{status.DisplayName}”. Its folder is in the Recycle Bin; the ChatGPT account itself is untouched.";
+        Log($"已移除“{status.DisplayName}”");
+        return $"已移除“{status.DisplayName}”，本地文件夹已移至回收站。ChatGPT 账号仍会保留。";
     });
 
     /// <summary>Puts the main ChatGPT back in charge of the browser extension after an account's copy took it over
@@ -248,10 +249,10 @@ public sealed class AccountManager
         while (chatgpt.PidUsing(data) == null)
         {
             if (DateTime.UtcNow > deadline)
-                throw new MultiException($"{label} didn't start. ChatGPT's own log is in %LOCALAPPDATA%\\Codex\\Logs.");
+                throw new MultiException($"{label}未能启动。请查看 ChatGPT 日志，位置为 %LOCALAPPDATA%\\Codex\\Logs。");
             Thread.Sleep(200);
         }
-        Log($"Opened {label} ({account.Id})");
+        Log($"已打开{label}（{account.Id}）");
     }
 
     /// <summary>Raises the window, then starts the copy again on the same folders: ChatGPT hands that start to the
@@ -271,18 +272,18 @@ public sealed class AccountManager
     void RequireChatGPT()
     {
         if (!chatgpt.Installed)
-            throw new MultiException("ChatGPT for Windows isn't installed. Install the ChatGPT desktop app from the Microsoft Store (chatgpt.com/download) and open it once.");
+            throw new MultiException("未找到 Windows 版 ChatGPT。请从微软商店安装 ChatGPT 桌面版（chatgpt.com/download），并启动一次。");
     }
 
     static MultiException DidNotQuit(string names) =>
-        new($"{names} didn't quit. If ChatGPT asked to confirm quitting, confirm and try again.");
+        new($"{names}未能退出。如果 ChatGPT 弹出退出提示，请确认后重试。");
 
     string ValidName(string name, string? ignoring)
     {
         string clean = name.Trim();
-        if (clean.Length == 0) throw new MultiException("The name is empty.");
+        if (clean.Length == 0) throw new MultiException("名称不能为空。");
         if (Snapshot().Accounts.Any(s => s.Account.Id != ignoring && string.Equals(s.DisplayName, clean, StringComparison.OrdinalIgnoreCase)))
-            throw new MultiException($"Another account is already called “{clean}”.");
+            throw new MultiException($"已有账号使用“{clean}”这个名称。");
         return clean;
     }
 
@@ -307,7 +308,7 @@ public sealed class AccountManager
         Directory.CreateDirectory(Layout.Home);
         FileStream handle;
         try { handle = new FileStream(Layout.LockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-        catch (IOException) { throw new MultiException("Another change is already running. Try again in a moment."); }
+        catch (IOException) { throw new MultiException("其他操作正在进行，请稍后重试。"); }
         using (handle) return body();
     }
 
@@ -327,5 +328,5 @@ public sealed class AccountManager
 
     /// <summary>"A", "A and B", "A, B and C".</summary>
     public static string List(List<string> items) =>
-        items.Count <= 1 ? items.FirstOrDefault() ?? "" : string.Join(", ", items.Take(items.Count - 1)) + " and " + items[^1];
+        items.Count <= 1 ? items.FirstOrDefault() ?? "" : string.Join("、", items.Take(items.Count - 1)) + "和" + items[^1];
 }

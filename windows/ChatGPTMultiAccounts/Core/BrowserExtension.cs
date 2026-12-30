@@ -86,7 +86,7 @@ public static class BrowserExtension
             if (Str(json["path"]) is not string path || !IsOurs(path, layout)) continue;
             json["path"] = mainHost;
             try { Files.WriteJson(json, manifest); fixedCount++; }
-            catch (Exception e) { changes.Add($"Couldn't fix {manifest}: {e.Message}"); }
+            catch (Exception e) { changes.Add($"无法修复 {manifest}。{e.Message}"); }
         }
         string registry = SharedRegistry(layout);
         if (Files.ReadJson(registry) is JsonObject shared && shared["entries"] is JsonArray all)
@@ -98,16 +98,16 @@ public static class BrowserExtension
                 foreach (var entry in kept) copy.Add(entry?.DeepClone());
                 shared["entries"] = copy;
                 try { Files.WriteJson(shared, registry); removed = all.Count - kept.Count; }
-                catch (Exception e) { changes.Add($"Couldn't update {registry}: {e.Message}"); }
+                catch (Exception e) { changes.Add($"无法更新 {registry}。{e.Message}"); }
             }
         }
         if (fixedCount + removed > 0)
         {
             static string Count(int n, string one, string many) => $"{n} {(n == 1 ? one : many)}";
             var parts = new List<string>();
-            if (fixedCount > 0) parts.Add(Count(fixedCount, "browser manifest", "browser manifests"));
-            if (removed > 0) parts.Add(Count(removed, "account entry", "account entries") + " in the shared registry");
-            changes.Insert(0, $"Gave ChatGPT's browser extension back to the main ChatGPT ({string.Join(", ", parts)})");
+            if (fixedCount > 0) parts.Add(Count(fixedCount, "份浏览器配置" , "份浏览器配置"));
+            if (removed > 0) parts.Add(Count(removed, "个账号条目", "个账号条目") + "（共享注册表）");
+            changes.Insert(0, $"已将浏览器扩展重新连接到主窗口（{string.Join("、", parts)}）");
         }
         return changes;
     }

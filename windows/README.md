@@ -1,62 +1,29 @@
-# ChatGPT Multi-Accounts for Windows (beta)
+# Codex 切号器 · Windows 中文版
 
-Several ChatGPT accounts at the same time in the ChatGPT desktop app for Windows: each account opens in its own
-ChatGPT window, signed in on its own, next to your main ChatGPT. The same rules and the same `accounts.json` format
-as the [macOS app](../macos), ported to C# / WinForms.
+本分支保留了独立窗口功能，并支持在原工作空间中切换 ChatGPT 账号。适用于安装了带 Codex 的微软商店版 ChatGPT 的 Windows 10 或 11 x64 电脑。首次使用前先打开一次 ChatGPT 并登录。
 
-## Install
+## 使用
 
-1. Download `ChatGPTMultiAccounts-<version>-windows-x64.zip` from the releases and unzip it anywhere (for example
-   `%LOCALAPPDATA%\Programs\ChatGPTMultiAccounts`).
-2. Run `ChatGPTMultiAccounts.exe`. It is one file with .NET included; Windows 10 or 11, 64-bit.
-   SmartScreen may warn the first time because the file isn't signed: **More info → Run anyway**.
+1. 点击「添加账号」，在独立窗口登录另一个账号。
+2. 保存工作，等正在执行的任务结束。在目标账号旁点击「切换账号」并确认。切号器会关闭目标账号的独立窗口和主窗口，换好登录后重新打开主窗口。
+3. 主窗口继续使用原来的 `%USERPROFILE%\.codex`。若侧栏没有显示旧任务，可从「本地任务」搜索，或点「打开最近任务」。也可从账号的「···」菜单选择任务并切换。
+4. 要同时使用两个独立空间，点击「独立多开」或从账号菜单打开独立窗口。
 
-Needs the ChatGPT desktop app that includes Codex, from the Microsoft Store (package `OpenAI.Codex`, checked with
-26.1103). Open it once before adding accounts.
+## 数据和恢复
 
-## Use
+- 切换会中断尚未完成的操作。共用主目录登录的命令行和编辑器也可能切换账号。发送消息前请确认当前账号有权使用所选内容。云端记录和权限不会随本地工作空间转移。
+- 仅支持两个已登录的 ChatGPT 文件登录，主目录和账号目录需在同一磁盘。切号器使用 Windows 文件替换操作交换登录位置，保留主目录下的项目、任务与配置。原账号可从列表切回。
+- 账号目录默认为 `%USERPROFILE%\.chatgpt-multi-accounts`。登录文件和账号目录含敏感数据，请勿上传或分享。
+- 登录文件短暂被占用时会重试。若切换意外中断，退出相关 ChatGPT 窗口后重新打开切号器，让程序根据 `pending-switch.json` 恢复。遇到文件冲突时先保留原文件，在设置中查看操作日志。
+- 本地任务列表以只读方式查询 `state_5.sqlite`，通过 Codex 桌面链接打开。客户端更新可能改变索引格式或账号可见范围。
 
-- **Add Account**: a new ChatGPT window opens at its sign-in screen; the main ChatGPT keeps running. Sign in there
-  with the other account. If the sign-in page goes straight to an account you already use, log out on that page
-  and sign in with the other one. The account shows in the list as soon as it has signed in.
-- **Open** starts a signed-in account in its own window; **Show** brings an open one forward; **Close** quits that
-  window, and the account stays signed in.
-- **Open All** starts every signed-in account, and the main ChatGPT; **Close All** quits every account's window
-  and leaves the main ChatGPT running.
-- The notification-area icon (next to the clock) lists the main ChatGPT and every account: one click opens it or
-  brings it forward.
-- **Settings**: keep running in the notification area, start with Windows, and open every account at startup.
+## 构建和测试
 
-## How it differs from the Mac
-
-The rules are those of [docs/how-it-works.md](../docs/how-it-works.md). What is different on Windows:
-
-| | macOS | Windows |
-|---|---|---|
-| ChatGPT app | `/Applications/ChatGPT.app` (`com.openai.codex`) | Microsoft Store package `OpenAI.Codex`, `ChatGPT.exe` |
-| Main ChatGPT's folders | `~/.codex`, `~/Library/Application Support/Codex` | `%USERPROFILE%\.codex`, `%APPDATA%\Codex` |
-| Starting a copy | `open -n -a ChatGPT --env … --args --user-data-dir=…` | `chatgpt-desktop.exe --user-data-dir=…` (the Store app's execution alias), with `CODEX_HOME`, `CODEX_ELECTRON_USER_DATA_PATH` and `CODEX_SPARKLE_ENABLED=false` in its environment |
-| Telling copies apart | `sysctl(KERN_PROCARGS2)` | each `ChatGPT.exe`'s command line, through WMI; helpers (`--type=`) are left out |
-| Quitting a copy | `NSRunningApplication.terminate()` | `WM_QUERYENDSESSION` + `WM_ENDSESSION` (`ENDSESSION_CLOSEAPP`) to its window, as Windows does when signing out; ChatGPT quits normally. Closing the window would only hide it in the notification area, so it isn't used. Nothing is force-quit. |
-| Bringing a copy forward | `NSRunningApplication.activate` | starting it again on the same folders: ChatGPT hands that start to the running copy, which shows its window |
-| Browser extension | manifests under `~/Library/Application Support/<browser>/NativeMessagingHosts`; shared registry `~/Library/Application Support/OpenAI/Codex/chrome-native-hosts-v2.json` | the manifest `%LOCALAPPDATA%\OpenAI\extension\com.openai.codexextension.json` (and any other the browsers' `HKCU\Software\…\NativeMessagingHosts` keys point at); shared registry `%LOCALAPPDATA%\OpenAI\Codex\chrome-native-hosts-v2.json`. The Windows registry itself is only read. |
-| Dock icon setting | copied from the main ChatGPT before each start | not needed: Windows has no Dock icon setting |
-| Socket paths | 103 bytes at most, so account folders stay short | no such limit |
-| Removing | Trash | Recycle Bin |
-| This tool's folder | `~/.chatgpt-multi-accounts` | `%USERPROFILE%\.chatgpt-multi-accounts` (`CMA_HOME` moves it) |
-
-Checked on ChatGPT 26.1103 for Windows: two account copies run next to the main ChatGPT, each on its own
-`CODEX_HOME` and window data; starting one again brings it forward without a second copy; both quit in a few
-seconds; the main ChatGPT keeps the same process throughout.
-
-Not ported yet: the `chatgpt-multi` command line tool and the `--demo` mode.
-
-## Build
+在 Windows 上安装 .NET 8 SDK，在仓库根目录用 PowerShell 执行以下命令。
 
 ```powershell
-windows\scripts\build.ps1        # runs the tests, then writes windows\dist\ChatGPTMultiAccounts.exe and a zip
-dotnet run --project windows\CoreTests              # the account rules against a pretend ChatGPT
-dotnet run --project windows\CoreTests -- --real    # adds, opens, brings forward, closes and removes two throwaway accounts
+dotnet run --project windows/CoreTests -c Release
+.\windows\scripts\build.ps1
 ```
 
-Needs the .NET 8 SDK. `windows\scripts\make-icon.ps1` makes `AppIcon.ico` from `assets/icon/AppIcon-1024.png`.
+默认测试使用临时目录和模拟账号。构建脚本会再次运行测试并将 Windows x64 版输出到 `windows/dist`。本分支的更改仅涉及 Windows，项目沿用原 MIT 许可证。

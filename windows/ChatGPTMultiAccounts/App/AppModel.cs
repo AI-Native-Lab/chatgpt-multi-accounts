@@ -9,6 +9,8 @@ namespace ChatGPTMultiAccounts.App;
 sealed class AppModel
 {
     public Snapshot? Snapshot { get; private set; }
+    public LocalTasks.IndexSummary Space {get; private set;} = new(-1,-1,null);
+    DateTime lastIndex;
     public string? Problem { get; private set; }
     public string? Busy { get; private set; }
     public Dictionary<string, long> Sizes { get; private set; } = new();
@@ -25,7 +27,7 @@ sealed class AppModel
         Manager = manager;
         Settings = settings;
         ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext
-             ?? throw new InvalidOperationException("AppModel must be made on the UI thread, after WinForms is set up.");
+             ?? throw new InvalidOperationException("请在窗口初始化后从界面线程创建应用模型。");
     }
 
     public List<AccountStatus> Statuses => Snapshot?.Accounts ?? new();
@@ -38,13 +40,13 @@ sealed class AppModel
     {
         get
         {
-            if (Snapshot == null) return Problem == null ? "ChatGPT Multi-Accounts" : "Something is wrong";
-            if (!Snapshot.Main.Installed) return "ChatGPT isn't installed";
+            if (Snapshot == null) return Problem == null ? "Codex 切号器" : "无法读取账号信息";
+            if (!Snapshot.Main.Installed) return "未安装 ChatGPT";
             return Snapshot.OpenCount switch
             {
-                0 => "No ChatGPT account open",
-                1 => "1 ChatGPT account open",
-                var n => $"{n} ChatGPT accounts open at once",
+                0 => "暂无打开的账号",
+                1 => "已打开 1 个账号",
+                var n => $"已打开 {n} 个账号",
             };
         }
     }
@@ -54,12 +56,12 @@ sealed class AppModel
         get
         {
             if (Snapshot == null) return Problem ?? "";
-            if (!Snapshot.Main.Installed) return "Install the ChatGPT desktop app from the Microsoft Store, then open it once.";
-            var parts = new List<string> { $"Main: {Snapshot.Main.SignIn?.Email ?? "signed out"}{(Snapshot.Main.Running ? "" : " (not open)")}" };
+            if (!Snapshot.Main.Installed) return "请从微软商店安装 ChatGPT 桌面版，并启动一次。";
+            var parts = new List<string> { $"当前账号　{Snapshot.Main.SignIn?.Email ?? "未登录"}{(Snapshot.Main.Running ? "" : "（未打开）")}" };
             int open = Snapshot.OpenAccounts.Count;
-            if (open > 0) parts.Add(open == 1 ? "1 other open" : $"{open} others open");
+            if (open > 0) parts.Add(open == 1 ? "另有 1 个已打开" : $"另有 {open} 个已打开");
             int closed = Snapshot.Accounts.Count - open;
-            if (closed > 0) parts.Add($"{closed} closed");
+            if (closed > 0) parts.Add($"{closed} 个已关闭");
             return string.Join(" · ", parts);
         }
     }
@@ -68,7 +70,7 @@ sealed class AppModel
 
     public void Refresh()
     {
-        if (refreshing) return;
+        if (refreshing || Busy!=null) return;
         refreshing = true;
         work.StartNew(() =>
         {
@@ -81,13 +83,15 @@ sealed class AppModel
                 if (snapshot.OpenAccounts.Count > 0) Manager.KeepBrowserExtensionWithMain();
             }
             catch (Exception e) { problem = e.Message; }
-            Post(() => { Snapshot = snapshot; Problem = problem; refreshing = false; });
+            var summary=DateTime.UtcNow-lastIndex>TimeSpan.FromSeconds(8)?LocalTasks.Summary(Manager.Layout.MainCodexHome):null;
+            Post(() => { if(summary!=null){Space=summary;lastIndex=DateTime.UtcNow;} Snapshot = snapshot; Problem = problem; refreshing = false; });
         });
     }
 
     /// <summary>Reads everything at once and waits for it; used before drawing screenshots.</summary>
     public void RefreshNow()
     {
+        Space=LocalTasks.Summary(Manager.Layout.MainCodexHome);
         try { Snapshot = Manager.Snapshot(); Problem = null; }
         catch (Exception e) { Snapshot = null; Problem = e.Message; }
         foreach (var status in Snapshot?.Accounts ?? new())
@@ -110,35 +114,73 @@ sealed class AppModel
 
     public void Add()
     {
-        if (Prompt.Text("Add a ChatGPT account",
-                "A new ChatGPT window opens at its sign-in screen, next to your main ChatGPT, which keeps running. Sign in there with the other account; it then stays signed in, in its own window, as long as you like.\n\nIf the sign-in page goes straight to an account you already use here, log out on that page and sign in with the other one.\n\nName (optional; it is named after its email otherwise):",
-                "For example: Work", "Open Sign-In Window", allowEmpty: true) is not string name) return;
-        Perform("Opening a new ChatGPT window…", _ => Manager.Add(name.Length == 0 ? null : name));
+        if (Prompt.Text("添加 ChatGPT 账号",
+                "请在独立窗口登录另一个账号，再回到切号器点“切换账号”。新账号将沿用当前的本地工作空间。\n\n如果登录页自动选中了已用过的账号，请在新窗口的登录页退出，再选择另一个账号。\n\n账号备注（可选，留空时显示邮箱）",
+                "例如，工作账号", "打开登录窗口", allowEmpty: true) is not string name) return;
+        Perform("正在打开新的 ChatGPT 窗口…", _ => Manager.Add(name.Length == 0 ? null : name));
+    }
+
+    public void ContinueTask(AccountStatus? target=null)
+    {
+        if(Busy!=null || Snapshot==null)return;
+        var expected=Snapshot.Main.SignIn?.Identity;
+        if(target!=null && (expected==null || target.SignIn?.Identity==null || target.SignIn.Identity==expected)){
+            Prompt.Info("请检查账号","需要在主窗口和独立窗口分别登录两个不同的 ChatGPT 账号。");return;
+        }
+        using var picker=new TaskPicker(Manager.Layout.MainCodexHome,target?.SignIn?.Email??target?.DisplayName);
+        var result=Prompt.Owner is Form owner && owner.Visible?picker.ShowDialog(owner):picker.ShowDialog();
+        if(result!=DialogResult.OK)return;
+        var id=picker.Selected;
+        if(target!=null) Perform("正在切换主空间账号…",progress=>Manager.Switch(target,expected,id,progress));
+        else if(id.HasValue)Perform("正在打开本地任务…",_=>Manager.LaunchMainThread(id));
+    }
+    public void DirectSwitch(AccountStatus target)
+    {
+        if(Busy!=null || Snapshot==null)return;
+        var old=Snapshot.Main.SignIn?.Identity;
+        if(old==null || target.SignIn?.Identity==null || target.SignIn.Identity==old){
+            Prompt.Info("请检查账号","请先分别登录两个不同的 ChatGPT 账号。");return;
+        }
+        var label=target.SignIn?.Email??target.DisplayName;
+        if(!Prompt.Confirm($"切换到 {label}？",
+            "将沿用原工作空间的项目和本地任务。切换会重启主窗口并关闭目标账号的独立窗口，正在运行的任务会中断。请先保存工作。\n\n共用此登录的命令行和编辑器也可能跟着换号。发送消息前请确认账号和内容。","切换账号"))return;
+        Perform("正在切换账号…",progress=>Manager.Switch(target,old,null,progress));
+    }
+    public void OpenRecent()
+    {
+        if(Space.Recent is Guid id)Perform("正在打开最近任务…",_=>Manager.LaunchMainThread(id));
+        else ContinueTask();
+    }
+
+    public void SelectAccount(AccountStatus status)
+    {
+        if(status.IsSignedIn)DirectSwitch(status);
+        else if(status.Id!=AccountManager.Original)Open(status);
     }
 
     public void Open(AccountStatus status) =>
-        Perform(status.IsOpen ? null : $"Opening {status.DisplayName}…", _ => Manager.Open(status.Id));
+        Perform(status.IsOpen ? null : $"正在打开“{status.DisplayName}”…", _ => Manager.Open(status.Id));
 
-    public void OpenAll() => Perform("Opening every account…", progress => Manager.OpenAll(progress));
+    public void OpenAll() => Perform("正在打开所有账号…", progress => Manager.OpenAll(progress));
 
-    public void Close(AccountStatus status) => Perform($"Closing {status.DisplayName}…", _ => Manager.Close(status.Id));
+    public void Close(AccountStatus status) => Perform($"正在关闭“{status.DisplayName}”…", _ => Manager.Close(status.Id));
 
-    public void CloseAll() => Perform("Closing every account…", progress => Manager.CloseAll(progress));
+    public void CloseAll() => Perform("正在关闭其他账号的窗口…", progress => Manager.CloseAll(progress));
 
     public void OpenMain() => Perform(null, _ => Manager.OpenMain());
 
     public void Rename(AccountStatus status)
     {
-        if (Prompt.Text($"Rename “{status.DisplayName}”", "New name:", status.DisplayName,
+        if (Prompt.Text($"重命名“{status.DisplayName}”", "新名称", status.DisplayName,
                 initial: status.Account.Name ?? "") is not string name) return;
         Perform(null, _ => Manager.Rename(status.Id, name));
     }
 
     public void Remove(AccountStatus status)
     {
-        if (!Prompt.Confirm($"Remove “{status.DisplayName}”?",
-                "Its folders go to the Recycle Bin, with its sign-in, chats and settings on this PC. The ChatGPT account itself is not touched; to use it here again, add it again and sign in.",
-                "Move to Recycle Bin")) return;
+        if (!Prompt.Confirm($"移除“{status.DisplayName}”？",
+                "该账号在这台电脑上的登录信息、聊天记录和设置将移至回收站。你的 ChatGPT 账号仍会保留。以后可以重新添加并登录。",
+                "移至回收站")) return;
         Perform(null, _ => Manager.Remove(status.Id));
     }
 
@@ -157,7 +199,7 @@ sealed class AppModel
         if (File.Exists(Manager.Layout.LogFile))
             Process.Start(new ProcessStartInfo(Manager.Layout.LogFile) { UseShellExecute = true });
         else
-            Prompt.Info("No activity yet", "The log starts when the first account is added or opened.");
+            Prompt.Info("暂无活动记录", "添加或打开账号后，这里会开始记录操作。");
     }
 
     static void Reveal(string path)
@@ -168,7 +210,7 @@ sealed class AppModel
     void Perform(string? label, Action<Action<string>> action)
     {
         if (Busy != null) return;
-        Busy = label ?? "Working…";
+        Busy = label ?? "正在处理…";
         Changed?.Invoke();
         work.StartNew(() =>
         {
@@ -177,6 +219,7 @@ sealed class AppModel
             catch (Exception e) { failure = e; }
             Post(() =>
             {
+                lastIndex=DateTime.MinValue;
                 Busy = null;
                 Refresh();
                 RefreshSizes();
