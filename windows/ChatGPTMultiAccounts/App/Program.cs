@@ -18,11 +18,13 @@ static class Program
             return;
         }
 
+        System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = new System.Globalization.CultureInfo("zh-CN");
         ApplicationConfiguration.Initialize();
         // The model hands results to the UI through this; WinForms would only install it with the first window.
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         var layout = Layout.System();
         var manager = new AccountManager(layout);
+        try{manager.RecoverIfNeeded();}catch(Exception e){Prompt.Error(e);return;}
         var settings = AppSettings.Load(layout.SettingsFile);
         var model = new AppModel(manager, settings);
 
@@ -59,7 +61,7 @@ static class Program
         // A failure in a click handler shows as a message instead of closing the app.
         Application.ThreadException += (_, e) => Prompt.Error(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            AccountManager.AppendLog($"Crash: {e.ExceptionObject}", layout.LogFile);
+            AccountManager.AppendLog($"程序异常　{e.ExceptionObject}", layout.LogFile);
         Application.Run(form);
     }
 }

@@ -107,10 +107,10 @@ public static class Files
 
     public static string FormatSize(long bytes)
     {
-        string[] units = { "bytes", "KB", "MB", "GB", "TB" };
+        string[] units = { "字节", "KB", "MB", "GB", "TB" };
         double v = bytes; int i = 0;
         while (v >= 1000 && i < units.Length - 1) { v /= 1000; i++; }
-        return i == 0 ? $"{bytes} bytes" : v >= 100 ? $"{v:0} {units[i]}" : $"{v:0.#} {units[i]}";
+        return i == 0 ? $"{bytes} 字节" : v >= 100 ? $"{v:0} {units[i]}" : $"{v:0.#} {units[i]}";
     }
 
     /// <summary>A full path with one kind of separator and no trailing one, for comparing folders.</summary>

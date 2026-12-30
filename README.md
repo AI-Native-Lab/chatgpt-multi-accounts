@@ -2,6 +2,8 @@
 
 # ChatGPT Multi-Accounts
 
+> **Windows 中文分支**　[切号与原工作空间说明](windows/README.md)。“切换账号”会重启主窗口并更换本地登录文件。下文的独立窗口说明仅适用于多开模式和原版客户端。
+
 **Use several ChatGPT accounts at the same time** in the **ChatGPT desktop app** on one Mac or Windows PC.
 
 Each account gets its own ChatGPT window, signed in on its own, running right next to your main ChatGPT. Chat with your work account in one window while a task runs on your personal account in another, and keep a client's account open in a third. There is no switching back and forth: nothing is swapped, signed out or restarted, and every account stays signed in for as long as you like.
