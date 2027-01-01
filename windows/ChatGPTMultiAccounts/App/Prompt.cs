@@ -1,9 +1,12 @@
+using System.Drawing;
+using System.Windows.Forms;
+
 namespace ChatGPTMultiAccounts.App;
 
 /// <summary>Questions and messages, as Windows task dialogs.</summary>
 static class Prompt
 {
-    public static IWin32Window? Owner;
+    public static IWin32Window? Owner { get; set; }
 
     public static bool Confirm(string title, string message, string button)
     {

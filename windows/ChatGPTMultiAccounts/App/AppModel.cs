@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Drawing;
+using System.Windows.Forms;
 using ChatGPTMultiAccounts.Core;
 
 namespace ChatGPTMultiAccounts.App;
@@ -11,9 +13,11 @@ sealed class AppModel
     public string? Problem { get; private set; }
     public string? Busy { get; private set; }
     readonly HashSet<string> opening = new();
-    public bool IsOpening(string id) => opening.Contains(id);
-    public bool OpeningWindows => opening.Count > 0;
-    public bool CanAdd => Installed && Busy == null && !IsOpening("add");
+    readonly HashSet<string> closing = new();
+    public string? PendingAction(string id) => closing.Contains(id) ? "Closing…" : opening.Contains(id) ? "Opening…" : null;
+    public bool Pending(string id) => PendingAction(id) != null;
+    public bool ChangingWindows => opening.Count > 0 || closing.Count > 0;
+    public bool CanAdd => Installed && Busy == null && !Pending("add");
     public Dictionary<string, long> Sizes { get; private set; } = new();
     public event Action? Changed;
 
@@ -46,30 +50,47 @@ sealed class AppModel
         }
         Changed?.Invoke();
     }
-    int syncing;
+    int syncing, promptCheck;
     System.Threading.Timer? syncTimer;
+    readonly WriterReleaseWatch releases;
 
     // Run independently of WinForms WM_TIMER, tray visibility, modal dialogs and
     // notification handling. Serialize with account operations, with at most one queued scan.
     public void StartBackground()
     {
-        syncTimer ??= new System.Threading.Timer(_ =>
-        {
-            if (Interlocked.Exchange(ref syncing, 1) != 0) return;
-            work.StartNew(() =>
-            {
-                try
-                {
-                    if (!ending.IsCancellationRequested && !Manager.ShareChats && Manager.SyncChats)
-                        Manager.SyncWhenChanged(Manager.Snapshot());
-                }
-                catch (Exception e) { AccountManager.AppendLog("Live sync failed. " + e.Message, Manager.Layout.LogFile); }
-                finally { Interlocked.Exchange(ref syncing, 0); }
-            });
-        }, null, 1000, 2500);
+        syncTimer ??= new System.Threading.Timer(_ => QueueSync(), null, 1000, 2500);
     }
 
-    public void StopBackground() { syncTimer?.Dispose(); ending.Cancel(); }
+    void QueueSync()
+    {
+        if (ending.IsCancellationRequested || Interlocked.Exchange(ref syncing, 1) != 0) return;
+        work.StartNew(() =>
+        {
+            // A release during a long scan must be able to queue a follow-up.
+            Interlocked.Exchange(ref syncing, 0);
+            try
+            {
+                if (!ending.IsCancellationRequested && !Manager.ShareChats && Manager.SyncChats)
+                    Manager.SyncWhenChanged(Manager.Snapshot(), promptCheck: Interlocked.Exchange(ref promptCheck, 0) != 0);
+            }
+            catch (Exception e) { AccountManager.AppendLog("Live sync failed. " + e.Message, Manager.Layout.LogFile); }
+        });
+    }
+
+    public void OnReply()
+    {
+        if (!Manager.SyncChats || Manager.ShareChats) return;
+        Interlocked.Exchange(ref promptCheck, 1);
+        QueueSync();
+    }
+
+    public void StopBackground()
+    {
+        ending.Cancel();
+        syncTimer?.Dispose();
+        Manager.WaitingForLocks -= releases.Update;
+        releases.Dispose();
+    }
 
     public string PlanText(string id, SignIn login)
     {
@@ -176,6 +197,8 @@ sealed class AppModel
     {
         Manager = manager;
         Settings = settings;
+        releases = new WriterReleaseWatch(QueueSync);
+        Manager.WaitingForLocks += releases.Update;
         ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext
              ?? throw new InvalidOperationException("AppModel must be made on the UI thread, after WinForms is set up.");
     }
@@ -184,7 +207,7 @@ sealed class AppModel
     public int OpenCount => Snapshot?.OpenCount ?? 0;
     public bool Installed => Snapshot?.Main.Installed == true;
 
-    public bool CanOpenAll => !OpeningWindows && Snapshot is { } s && (s.ReadyToOpen.Count > 0 || (!s.Main.Running && s.Main.Installed));
+    public bool CanOpenAll => !ChangingWindows && Snapshot is { } s && (s.ReadyToOpen.Count > 0 || (!s.Main.Running && s.Main.Installed));
 
     public string Headline
     {
@@ -239,9 +262,17 @@ sealed class AppModel
     }
 
     int maintenancePending;
+    int? pendingActivation;
+    bool refreshAfterClose;
     public async void Refresh(int? activatedPid = null)
     {
-        if (refreshing || ending.IsCancellationRequested) return;
+        if (ending.IsCancellationRequested) return;
+        if (refreshing)
+        {
+            // A focus change during a status read used to get lost until the next tick.
+            if (activatedPid.HasValue) pendingActivation = activatedPid;
+            return;
+        }
         refreshing = true;
         nextRefresh = Environment.TickCount64 + 1000;
         var previous = Snapshot;
@@ -289,6 +320,13 @@ sealed class AppModel
         {
             refreshing = false;
             if (!ending.IsCancellationRequested) Changed?.Invoke();
+            if (pendingActivation.HasValue || refreshAfterClose)
+            {
+                var pid = pendingActivation;
+                pendingActivation = null;
+                refreshAfterClose = false;
+                Refresh(pid);
+            }
         }
     }
 
@@ -330,12 +368,25 @@ sealed class AppModel
     // window doesn't modify a profile and need not wait for another launch.
     async void OpenWindows(string[] ids, Action launch, int? running = null, Account? account = null)
     {
-        if (Busy != null || ending.IsCancellationRequested || ids.Length == 0 || ids.Any(IsOpening)) return;
+        if (Busy != null || ending.IsCancellationRequested || ids.Length == 0 || ids.Any(Pending)) return;
         opening.UnionWith(ids);
         Changed?.Invoke();
         Exception? failure = null;
         try
         {
+            if (running is int destination && Manager.SyncChats && !Manager.ShareChats)
+            {
+                // Give a fast sync a head start before ChatGPT loads the selected
+                // thread. A long scan continues in the background without blocking Show.
+                var check = work.StartNew(() =>
+                {
+                    if (ending.IsCancellationRequested || !Manager.SyncChats || Manager.ShareChats) return;
+                    try { Manager.SyncWhenChanged(Manager.Snapshot(), destination); }
+                    catch (Exception e) { AccountManager.AppendLog("Show sync failed. " + e.Message, Manager.Layout.LogFile); }
+                });
+                await Task.WhenAny(check, Task.Delay(350)).ConfigureAwait(false);
+                if (ending.IsCancellationRequested) return;
+            }
             // A process can exit between the last snapshot and a Show click.
             // In that case re-resolve the account on the normal launch queue.
             if (running is not int pid || !await Task.Run(() => Manager.FocusNotification(pid, account)).ConfigureAwait(false))
@@ -362,9 +413,34 @@ sealed class AppModel
         OpenWindows(ids.ToArray(), () => Manager.OpenAll());
     }
 
-    public void Close(AccountStatus status) => Perform($"Closing {status.DisplayName}…", _ => Manager.Close(status.Id));
+    // Waiting for Electron to exit does not modify any profile files. Keep it
+    // off the launch/sync queue and let Refresh schedule post-close maintenance.
+    async void CloseWindow(string id, Action quit)
+    {
+        if (Busy != null || ending.IsCancellationRequested || Pending(id)) return;
+        closing.Add(id);
+        Changed?.Invoke();
+        Exception? failure = null;
+        try { await Task.Run(quit).ConfigureAwait(false); }
+        catch (Exception e) { failure = e; }
+        if (ending.IsCancellationRequested) return;
+        Post(() =>
+        {
+            closing.Remove(id);
+            if (refreshing) refreshAfterClose = true;
+            else Refresh();
+            if (failure != null) Prompt.Error(failure);
+        });
+    }
 
-    public void CloseAll() => Perform("Closing every account…", progress => Manager.CloseAll(progress));
+    public void Close(AccountStatus status) => CloseWindow(status.Id, () => Manager.CloseAccount(status));
+    public void CloseMain(int pid) => CloseWindow("main", () => Manager.CloseMain(pid));
+
+    public void CloseAll()
+    {
+        if (ChangingWindows) return;
+        foreach (var status in Statuses.Where(s => s.IsOpen).ToArray()) Close(status);
+    }
 
     public void OpenMain() => OpenWindows(["main"], Manager.OpenMain, Snapshot?.Main.Pid);
 
@@ -472,7 +548,7 @@ sealed class AppModel
             + $"{Path.Combine(Manager.Layout.SharingFolder, "backups")}.\n\n"
             + "• Live sync updates open profiles every few seconds. Busy conversations wait until Codex releases them.\n"
             + "• Repeated imports are combined. Duplicate files are kept in the backups folder.\n"
-            + "• Continue a chat in one window at a time. If two windows add to one chat, each keeps its own version.\n"
+            + "• Continue a chat in one window at a time. If the same prompt got different answers, the longer verified history can replace the shorter one after a backup.\n"
             + "• Names sync automatically. Archive and deletion sync are separate options, off by default.\n"
             + "• A chat started with another ChatGPT account may be refused by OpenAI when continued.\n"
             + "• Each window holds a copy of every chat, so this takes disk space.\n\n"

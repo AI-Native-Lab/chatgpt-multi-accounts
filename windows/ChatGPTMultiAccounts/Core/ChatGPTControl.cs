@@ -22,9 +22,9 @@ public interface IChatGPTControl
     /// helpers have. False when it is still running after <paramref name="timeout"/>. Never force-quits.</summary>
     bool Quit(int pid, TimeSpan timeout);
     /// <summary>Starts the main ChatGPT, or brings it forward when it runs.</summary>
-    void LaunchMain();
+    void LaunchMain(bool newChat = false);
     /// <summary>Starts another copy of ChatGPT on an account's folders, or brings that copy forward when it runs.</summary>
-    void LaunchAccount(string codexHome, string dataFolder);
+    void LaunchAccount(string codexHome, string dataFolder, bool newChat = false);
     /// <summary>Raises an interactive window. False means the profile launcher must ask ChatGPT to reopen it.</summary>
     bool BringForward(int pid);
     bool NavigateLocal(int pid, string home, string? folder, Guid thread) => false;
@@ -144,12 +144,19 @@ public sealed class SystemChatGPTControl : IChatGPTControl
 
     public bool Quit(int pid, TimeSpan timeout)
     {
-        var target = Processes(fresh: true).FirstOrDefault(p => p.Pid == pid);
+        var processes = Processes(fresh: true);
+        var target = processes.FirstOrDefault(p => p.Pid == pid && !p.IsHelper);
         if (target == null) return true;
         bool isMain = target.IsMainIn(mainData);
+        bool SameProfile(ChatGPTProcess p) => isMain ? p.IsMainIn(mainData)
+            : target.DataFolder!.Equals(p.DataFolder, StringComparison.OrdinalIgnoreCase);
         // Chromium quits like File > Exit when Windows says the session ends for this app. Closing the window would
-        // only hide ChatGPT in the notification area.
-        var windows = Native.TopLevelWindows(pid).Where(h => Native.ClassName(h) == "Chrome_WidgetWin_1").ToList();
+        // only hide ChatGPT in the notification area. A Windows toast can have
+        // started a second browser for the same profile. Include only the ones
+        // present when Close was requested, never a later replacement process.
+        var windows = processes.Where(p => !p.IsHelper && SameProfile(p))
+            .SelectMany(p => Native.TopLevelWindows(p.Pid))
+            .Where(h => Native.ClassName(h) == "Chrome_WidgetWin_1").ToList();
         if (windows.Count == 0) return false;
         foreach (var h in windows)
             Native.SendMessageTimeout(h, Native.WM_QUERYENDSESSION, IntPtr.Zero, (IntPtr)Native.ENDSESSION_CLOSEAPP, Native.SMTO_ABORTIFHUNG, 5000, out _);
@@ -159,29 +166,32 @@ public sealed class SystemChatGPTControl : IChatGPTControl
         while (DateTime.UtcNow < deadline)
         {
             var all = Processes(fresh: true);
-            bool alive = all.Any(p => p.Pid == pid);
-            // Its helpers (GPU, network, renderers) name the same folder; wait for them too.
-            bool helpers = all.Any(p => p.IsHelper && (isMain ? p.IsMainIn(mainData)
-                : target.DataFolder!.Equals(p.DataFolder, StringComparison.OrdinalIgnoreCase)));
-            if (!alive && !helpers) return true;
+            // Wait for this profile's browsers and their GPU/network/render helpers.
+            if (!all.Any(SameProfile)) return true;
             Thread.Sleep(300);
         }
         return false;
     }
 
-    public void LaunchMain() => Start(LaunchInfo());
+    public void LaunchMain(bool newChat = false) => Start(LaunchInfo(newChat));
 
-    public void LaunchAccount(string codexHome, string dataFolder) => Start(AccountLaunch(codexHome, dataFolder));
+    public void LaunchAccount(string codexHome, string dataFolder, bool newChat = false) =>
+        Start(AccountLaunch(codexHome, dataFolder, newChat));
 
-    ProcessStartInfo AccountLaunch(string codexHome, string dataFolder)
+    internal ProcessStartInfo AccountLaunch(string codexHome, string dataFolder, bool newChat = false)
     {
         var info = LaunchInfo();
         info.Environment[ChatGPTApp.CodexHomeVariable] = codexHome;
         info.Environment[ChatGPTApp.UserDataVariable] = dataFolder;
         info.Environment[ChatGPTApp.UpdaterVariable] = "false";
         info.ArgumentList.Add(ChatGPTApp.UserDataSwitch + dataFolder);
+        if (newChat) info.ArgumentList.Add(NewChatRoute);
         return info;
     }
+
+    // A pending navigation at startup suppresses restoration of the last route.
+    // Keep this prompt-free URI on the profile's own command line, after Chromium flags.
+    const string NewChatRoute = "codex://threads/new";
 
     // Keep the deep link as an argument to the exact profile's launcher. Passing
     // it to ShellExecute would send it to the default Windows protocol handler.
@@ -198,7 +208,7 @@ public sealed class SystemChatGPTControl : IChatGPTControl
     /// <summary>ChatGPT hands its environment to its terminals and tools. Keep out this tool's own variables,
     /// ChatGPT's (when this runs in one of its terminals, they name that copy's folders) and Electron's
     /// (ELECTRON_RUN_AS_NODE, set in an editor's terminal, would stop ChatGPT from opening a window).</summary>
-    ProcessStartInfo LaunchInfo()
+    internal ProcessStartInfo LaunchInfo(bool newChat = false)
     {
         var info = new ProcessStartInfo(Launcher())
         {
@@ -208,6 +218,7 @@ public sealed class SystemChatGPTControl : IChatGPTControl
         foreach (var key in info.Environment.Keys.ToList())
             if (new[] { "CMA_", "CODEX_", "ELECTRON_" }.Any(p => key.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
                 info.Environment.Remove(key);
+        if (newChat) info.ArgumentList.Add(NewChatRoute);
         return info;
     }
 

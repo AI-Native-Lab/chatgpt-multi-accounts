@@ -8,7 +8,7 @@ public static partial class ChatSync
     // The primary key of an index is the physical session UUID at the end of the file name.
     const string Projection = "thread_history_projection_state";
     static readonly string[] HistoryTables = ["thread_turns", "thread_items", "thread_realtime_items", Projection];
-    internal static string ProjectionQuery(string file)
+    internal static string ProjectionQuery(string file, string? session = null)
     {
         bool status = Sqlite.ReadOnly(file, "PRAGMA table_info(thread_turns)").Any(r => r[1] as string == "status");
         // A terminal status can arrive after the final rollout byte was already indexed.
@@ -17,7 +17,8 @@ public static partial class ChatSync
         return "SELECT thread_id,next_rollout_byte_offset,next_rollout_ordinal," +
             "(SELECT count(*) FROM thread_turns t WHERE t.thread_id=p.thread_id)," +
             "(SELECT count(*) FROM thread_items i WHERE i.thread_id=p.thread_id)," + finished +
-            " FROM thread_history_projection_state p ORDER BY thread_id";
+            " FROM thread_history_projection_state p" +
+            (session == null ? " ORDER BY thread_id" : $" WHERE p.thread_id={Sqlite.Quote(session)}");
     }
 
     sealed record Cursor(long Bytes, long Ordinal, long Turns, long Items, long Finished)
@@ -34,6 +35,19 @@ public static partial class ChatSync
 
     sealed partial class Changes
     {
+        static string At(Cursor end) => $"next_rollout_byte_offset={end.Bytes} AND next_rollout_ordinal={end.Ordinal}";
+
+        static void CheckHistorySchema(Sqlite.Copy snapshot, Catalog destination)
+        {
+            foreach (string table in HistoryTables)
+            {
+                var columns = Columns(snapshot, table);
+                if (!columns.Contains("thread_id") || !columns.SequenceEqual(
+                    Sqlite.ReadOnly(destination.File, $"PRAGMA table_info({table})").Select(r => r[1] as string)))
+                    throw new IOException("Incompatible history schemas.");
+            }
+        }
+
         readonly Dictionary<string, Catalog> catalogs = new();
         readonly Dictionary<(string Thread, string Session), List<Edition>> editions = new();
 
@@ -88,8 +102,9 @@ public static partial class ChatSync
                 !from.Entries.TryGetValue(key, out var end) || end.Bytes <= 0 ||
                 end.Bytes > Size(path) || CompleteLength(path, end.Bytes) != end.Bytes) return null;
             var before = to.Entries.GetValueOrDefault(key);
-            if (before != null && (!end.Extends(before) || before.Bytes >= end.Bytes)) return null;
-            if (own?.File != null && Size(own.File) >= end.Bytes) return null;
+            bool longer = before != null && end.Finished > before.Finished && end.Turns > before.Turns;
+            if (!longer && before != null && (!end.Extends(before) || before.Bytes >= end.Bytes)) return null;
+            if (!longer && own?.File != null && Size(own.File) >= end.Bytes) return null;
             string match = $"thread_id={Sqlite.Quote(key)}";
             if (!from.CheckedSchema)
             {
@@ -102,9 +117,8 @@ public static partial class ChatSync
             if (!from.CanStream) return null;
             // Do not copy a large database on every token, command or progress event.
             // A stale inProgress flag from an earlier interrupted turn is insufficient.
-            string query = $"SELECT 1 FROM {Projection} WHERE {match} AND next_rollout_byte_offset={end.Bytes} " +
-                $"AND next_rollout_ordinal={end.Ordinal} AND EXISTS(SELECT 1 FROM thread_items WHERE {match} " +
-                $"AND rollout_ordinal >= {before?.Ordinal ?? 0} AND rollout_ordinal < {end.Ordinal} " +
+            string query = $"SELECT 1 FROM {Projection} p WHERE {match} AND EXISTS(SELECT 1 FROM thread_items WHERE {match} " +
+                $"AND rollout_ordinal >= {(longer ? 0 : before?.Ordinal ?? 0)} AND rollout_ordinal < p.next_rollout_ordinal " +
                 "AND item_type IN ('userMessage','agentMessage') AND turn_id=(SELECT turn_id FROM " +
                 $"(SELECT turn_id,status FROM thread_turns WHERE {match} ORDER BY rollout_ordinal DESC LIMIT 1) " +
                 "WHERE status='inProgress'))";
@@ -114,6 +128,20 @@ public static partial class ChatSync
                 from.Snapshot = Sqlite.CopyOf(from.File, online: true);
             }
             if (from.Snapshot.Query(query).Count != 1) return null;
+            // A busy source may have advanced between ObserveHistory and the
+            // online backup. Publish exactly what this snapshot indexes instead
+            // of losing every attempt to the next command or token event.
+            if (from.Snapshot.Query(ProjectionQuery(from.Snapshot.File, key)) is not
+                [[_, long bytes, long ordinal, long turnCount, long itemCount, long finished]]) return null;
+            var actual = new Cursor(bytes, ordinal, turnCount, itemCount, finished);
+            if (actual != end)
+            {
+                if (!actual.Extends(end) || bytes > Size(path) || CompleteLength(path, bytes) != bytes ||
+                    !editions.TryGetValue((chat.Id, key), out var available)) return null;
+                from.Entries[key] = end = actual;
+                available.RemoveAll(e => e.Owner == source);
+                available.Add(new(source, path, actual));
+            }
             foreach (string table in HistoryTables)
                 if (!Columns(from.Snapshot, table).SequenceEqual(
                     Sqlite.ReadOnly(to.File, $"PRAGMA table_info({table})").Select(r => r[1] as string))) return null;
@@ -159,33 +187,31 @@ public static partial class ChatSync
                 {
                     var snapshot = source.Snapshot ??= Sqlite.CopyOf(source.File, online: true);
                     var sql = new List<string>();
-                    foreach (string table in HistoryTables)
-                    {
-                        var columns = Columns(snapshot, table);
-                        if (!columns.Contains("thread_id") || !columns.SequenceEqual(
-                            Sqlite.ReadOnly(destination.File, $"PRAGMA table_info({table})").Select(r => r[1] as string)))
-                            throw new IOException("Incompatible history schemas.");
-                    }
+                    CheckHistorySchema(snapshot, destination);
                     foreach (var (session, _, before, after) in rows)
                     {
                         string match = $"thread_id={Sqlite.Quote(session)}";
-                        string At(Cursor end) => $"next_rollout_byte_offset={end.Bytes} AND next_rollout_ordinal={end.Ordinal}";
                         string expected = before == null ? $"NOT EXISTS(SELECT 1 FROM main.{Projection} WHERE {match})"
                             : $"EXISTS(SELECT 1 FROM main.{Projection} WHERE {match} AND {At(before)})";
-                        sql.Add($"INSERT INTO guard VALUES ({expected} AND EXISTS(SELECT 1 FROM src.{Projection} WHERE {match} AND {At(after)}) " +
-                            $"AND NOT EXISTS(SELECT turn_id FROM main.thread_turns WHERE {match} EXCEPT SELECT turn_id FROM src.thread_turns WHERE {match}));");
+                        // A single busy thread or an unrelated branch must not roll back all other repairs.
+                        sql.Add($"INSERT INTO temp.ready SELECT {Sqlite.Quote(session)} WHERE {expected} " +
+                            $"AND EXISTS(SELECT 1 FROM src.{Projection} WHERE {match} AND {At(after)}) " +
+                            $"AND NOT EXISTS(SELECT turn_id FROM main.thread_turns WHERE {match} EXCEPT SELECT turn_id FROM src.thread_turns WHERE {match});");
                         foreach (string table in HistoryTables)
                         {
                             string delta = before == null ? "" : $" EXCEPT SELECT * FROM main.{table} WHERE {match}";
-                            sql.Add($"INSERT OR REPLACE INTO main.{table} SELECT * FROM src.{table} WHERE {match}{delta};");
+                            sql.Add($"INSERT OR REPLACE INTO main.{table} SELECT * FROM src.{table} WHERE {match} " +
+                                $"AND thread_id IN (SELECT id FROM temp.ready){delta};");
                         }
                     }
                     if (eligible?.Invoke(d.Window) == false) return;
-                    Sqlite.Write(destination.File, $"ATTACH DATABASE {Sqlite.Quote(snapshot.File)} AS src;BEGIN IMMEDIATE;" +
-                        "CREATE TEMP TABLE guard(ok INTEGER CHECK(ok=1));" + string.Concat(sql) + "COMMIT;DETACH DATABASE src;");
-                    original.Received.UnionWith(rows.Select(x => x.Thread));
-                    report.Histories += rows.Count;
-                    repaired += rows.Count;
+                    var ready = Sqlite.WriteReturning(destination.File, $"ATTACH DATABASE {Sqlite.Quote(snapshot.File)} AS src;BEGIN IMMEDIATE;" +
+                        "CREATE TEMP TABLE ready(id TEXT PRIMARY KEY);" + string.Concat(sql) + "COMMIT;SELECT id FROM temp.ready;")
+                        .Select(row => (string)row[0]!).ToHashSet();
+                    original.Received.UnionWith(rows.Where(x => ready.Contains(x.Session)).Select(x => x.Thread));
+                    report.Deferred += rows.Count - ready.Count;
+                    report.Histories += ready.Count;
+                    repaired += ready.Count;
                 }
                 catch (IOException e)
                 {

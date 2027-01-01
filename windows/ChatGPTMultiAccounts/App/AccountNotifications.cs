@@ -49,6 +49,7 @@ sealed class AccountNotifications(AppModel model) : IDisposable
                 return result;
             });
             if (stopped) return;
+            if (notices.Any(n => n.Kind is "turn-complete" or "turn-result-ready")) model.OnReply();
             foreach (var notice in notices.OrderBy(n => n.Time))
             {
                 var issuer = snapshot.Accounts.Find(x => x.Pid == notice.Pid);
@@ -170,7 +171,7 @@ sealed class AccountNotifications(AppModel model) : IDisposable
         foreach (var form in visible.Values.Reverse())
         {
             bottom -= form.Height;
-            form.Location = new Point(area.Right - form.Width - 14, Math.Max(area.Top, bottom));
+            form.Place(area.Right - form.Width - 14, Math.Max(area.Top, bottom));
             bottom -= 8;
         }
     }

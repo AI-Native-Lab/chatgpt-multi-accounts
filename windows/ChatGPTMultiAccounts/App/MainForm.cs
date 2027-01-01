@@ -160,7 +160,7 @@ sealed class MainForm : Form
         headline.Text = model.Headline;
         subheadline.Text = model.Subheadline;
         closeAllButton.Visible = model.Snapshot?.OpenAccounts.Count > 0;
-        closeAllButton.Enabled = idle && !model.OpeningWindows;
+        closeAllButton.Enabled = idle && !model.ChangingWindows;
         openAllButton.Enabled = idle && model.CanOpenAll;
         addButton.Enabled = model.CanAdd;
         string tip = Truncate(model.Busy ?? model.Headline, 63);
@@ -193,8 +193,8 @@ sealed class MainForm : Form
             {
                 string profile = id.StartsWith("account/") ? id[8..] : id;
                 card.SetThemeRing(model.AvatarColor(profile));
-                bool pending = model.IsOpening(profile);
-                layoutChanged |= card.UpdateDetails(details!, idle && !pending, pending);
+                string? pending = model.PendingAction(profile);
+                layoutChanged |= card.UpdateDetails(details!, idle && pending == null, pending);
             }
             else if (item.Panel != footer) item.Panel.Enabled = id == "empty" ? model.CanAdd : idle;
             pos++;
@@ -239,6 +239,10 @@ sealed class MainForm : Form
         if (includeLabel && id != "main") text = login.Label + Environment.NewLine + text;
         if (model.Sizes.TryGetValue(id, out long size))
             text += Environment.NewLine + "Profile  •  " + Files.FormatSize(size) + " on disk";
+        int waiting = model.Manager.WaitingChats(id);
+        if (model.Settings.SyncCodexChats && waiting > 0)
+            text += Environment.NewLine + (waiting == 1 ? "1 chat update" : $"{waiting} chat updates") +
+                " waiting for this account to release the chat. Sync will retry automatically.";
         return text;
     }
 
@@ -270,6 +274,7 @@ sealed class MainForm : Form
         var badges = new List<(string, Color)> { ("Main", Theme.Gray), (main.Running ? "● Open" : "Not open", main.Running ? Theme.Green : Theme.Gray) };
         var card = new Card(main.DisplayName, main.DisplayName, badges, "", null, dim: false);
         card.AddButton(main.Running ? "Show" : "Open", model.OpenMain, enabled: main.Installed);
+        if (main.Pid is int pid) card.AddButton("Close", () => model.CloseMain(pid));
         return card;
     }
 
@@ -405,23 +410,25 @@ sealed class MainForm : Form
 
         if (model.Snapshot?.Main is { } main)
             menu.Items.Add(new ToolStripMenuItem($"Main ChatGPT — {main.SignIn?.Email ?? "signed out"}", null, (_, _) => model.OpenMain())
-                { Checked = main.Running, Enabled = idle && main.Installed && !model.IsOpening("main") });
+                { Checked = main.Running, Enabled = idle && main.Installed && !model.Pending("main") });
         foreach (var status in model.Statuses)
         {
             string title = status.DisplayName + (status.IsSignedIn ? "" : status.IsOpen ? "  (signing in)" : "  (not signed in)");
             var s = status;
-            menu.Items.Add(new ToolStripMenuItem(title, null, (_, _) => model.Open(s)) { Checked = status.IsOpen, Enabled = idle && !model.IsOpening(s.Id) });
+            menu.Items.Add(new ToolStripMenuItem(title, null, (_, _) => model.Open(s)) { Checked = status.IsOpen, Enabled = idle && !model.Pending(s.Id) });
         }
         var open = model.Statuses.Where(s => s.IsOpen).ToList();
-        if (open.Count > 0)
+        if (open.Count > 0 || model.Snapshot?.Main.Running == true)
         {
             var close = new ToolStripMenuItem("Close") { Enabled = idle };
-            foreach (var s in open) close.DropDownItems.Add(s.DisplayName, null, (_, _) => model.Close(s)).Enabled = !model.IsOpening(s.Id);
+            if (model.Snapshot?.Main.Pid is int pid)
+                close.DropDownItems.Add("Main ChatGPT", null, (_, _) => model.CloseMain(pid)).Enabled = !model.Pending("main");
+            foreach (var s in open) close.DropDownItems.Add(s.DisplayName, null, (_, _) => model.Close(s)).Enabled = !model.Pending(s.Id);
             menu.Items.Add(close);
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Open All Accounts", null, (_, _) => model.OpenAll()) { Enabled = idle && model.CanOpenAll });
-        menu.Items.Add(new ToolStripMenuItem("Close All Accounts", null, (_, _) => model.CloseAll()) { Enabled = idle && !model.OpeningWindows && open.Count > 0 });
+        menu.Items.Add(new ToolStripMenuItem("Close All Accounts", null, (_, _) => model.CloseAll()) { Enabled = idle && !model.ChangingWindows && open.Count > 0 });
         menu.Items.Add(new ToolStripMenuItem("Add Account…", null, (_, _) => model.Add()) { Enabled = model.CanAdd });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Settings…", null, (_, _) => { ShowWindow(); ShowSettings(); });
@@ -583,11 +590,11 @@ sealed class Card : Panel
         finally { fitting = false; }
     }
 
-    public bool UpdateDetails(string text, bool idle, bool opening)
+    public bool UpdateDetails(string text, bool idle, string? pending)
     {
         if (actions.Enabled != idle) actions.Enabled = idle;
         var first = actions.Controls.OfType<Button>().FirstOrDefault();
-        string? caption = opening ? "Opening…" : first?.Tag as string;
+        string? caption = pending ?? first?.Tag as string;
         if (description.Text == text && first?.Text == caption) return false;
         int oldHeight = Height;
         if (first != null && caption != null) first.Text = caption;

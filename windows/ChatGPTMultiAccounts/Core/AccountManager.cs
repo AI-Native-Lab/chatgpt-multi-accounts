@@ -34,7 +34,7 @@ public sealed record Snapshot(MainState Main, List<AccountStatus> Accounts)
 ///
 /// Rules that keep every sign-in and the main ChatGPT safe:
 /// - The main ChatGPT's folders are only read (unless the person turns on sharing chats, or cleans up after the old
-///   way of sharing them), and the main ChatGPT is never quit or restarted. Live sharing respects Codex writer locks.
+///   way of sharing them). Only the main row's explicit Close can quit it. Live sharing respects Codex writer locks.
 /// - Each account signs in once, in its own copy of ChatGPT, on its own folders. Sign-ins are never copied between
 ///   folders, so no two copies ever share (and fight over) one set of tokens.
 /// - Nothing is force-quit. The separate usage reader requests account limits through Codex.</summary>
@@ -56,16 +56,22 @@ public sealed class AccountManager
 
     readonly IChatGPTControl chatgpt;
     readonly LiveSyncMonitor monitor = new();
+    internal event Action<IReadOnlyCollection<string>>? WaitingForLocks;
     public string? SyncStatus { get; private set; }
+    // Replace the snapshot as a unit. The UI can read it while the sync queue is working.
+    volatile IReadOnlyDictionary<string, int> waitingForHistory = new Dictionary<string, int>();
+    public int WaitingChats(string profile) => waitingForHistory.GetValueOrDefault(profile);
 
     void RecordSync(ChatSync.Report report)
     {
+        waitingForHistory = report.WaitingForHistory.GroupBy(x => x.Profile).ToDictionary(g => g.Key, g => g.Count());
         bool error = report.Notes.Any(n => n.StartsWith("Couldn't", StringComparison.Ordinal));
         var pending = report.Deferred + report.Pending;
         string status = error ? "Check Activity Log" : report.Conflicts > 0 ? "Conflicting versions kept" :
             pending > 0 ? "Busy chats will retry automatically" : "Local chats checked";
         SyncStatus = $"Live sync  •  {DateTime.Now:HH:mm}  •  {status}";
-        if (pending > 0 || error) monitor.Retry(Environment.TickCount64);
+        if (pending > 0 || error) monitor.Retry(Environment.TickCount64, report.BusyLocks);
+        WaitingForLocks?.Invoke(pending > 0 || error ? report.BusyLocks.Keys : Array.Empty<string>());
     }
 
     public AccountManager(Layout layout, IChatGPTControl? chatgpt = null)
@@ -137,7 +143,7 @@ public sealed class AccountManager
         accounts.Add(account);
         Registry.Save(accounts, Layout.AccountsFile);
         Log($"Added {(clean != null ? $"“{clean}”" : "a new account")} in {Layout.Folder(account)}");
-        Launch(account, clean != null ? $"“{clean}”" : "The new account");
+        Launch(account, clean != null ? $"“{clean}”" : "The new account", signedIn: false);
         return account;
     });
 
@@ -150,7 +156,7 @@ public sealed class AccountManager
             BringForward(status.Account, pid);
             return $"Brought “{status.DisplayName}” forward.";
         }
-        Launch(status.Account, $"“{status.DisplayName}”");
+        Launch(status.Account, $"“{status.DisplayName}”", status.IsSignedIn);
         return status.IsSignedIn
             ? $"Opened “{status.DisplayName}” in its own ChatGPT window."
             : $"Opened “{status.DisplayName}” at ChatGPT's sign-in screen.";
@@ -165,9 +171,9 @@ public sealed class AccountManager
         {
             progress?.Invoke("Opening the main ChatGPT…");
             if (ShareChats) ShareProjects();
-            if (SyncOrRestore) GiveChats(new[] { MainId }, progress);
+            if (SyncOrRestore) GiveChats(new[] { MainId }, progress, live: true);
             Log("Opening the main ChatGPT");
-            chatgpt.LaunchMain();
+            chatgpt.LaunchMain(newChat: StartOnNewChat(null));
             opened.Add("the main ChatGPT");
             Pause();
         }
@@ -175,7 +181,7 @@ public sealed class AccountManager
         for (int i = 0; i < ready.Count; i++)
         {
             progress?.Invoke($"Opening “{ready[i].DisplayName}”…");
-            Launch(ready[i].Account, $"“{ready[i].DisplayName}”");
+            Launch(ready[i].Account, $"“{ready[i].DisplayName}”", signedIn: true);
             opened.Add($"“{ready[i].DisplayName}”");
             if (i < ready.Count - 1) Pause();
         }
@@ -184,13 +190,23 @@ public sealed class AccountManager
     });
 
     /// <summary>Quits an account's own ChatGPT window. Its sign-in stays in its folder.</summary>
-    public string Close(string query)
+    public string Close(string query) => CloseAccount(Find(query));
+
+    internal string CloseAccount(AccountStatus status)
     {
-        var status = Find(query);
         if (status.Pid is not int pid) return $"“{status.DisplayName}” isn't open.";
-        if (!chatgpt.Quit(pid, QuitTimeout)) throw DidNotQuit($"“{status.DisplayName}”");
-        Log($"Closed “{status.DisplayName}”");
+        QuitProfile(pid, Layout.DataFolder(status.Account), $"“{status.DisplayName}”");
         return $"Closed “{status.DisplayName}”. It stays signed in, ready to open again.";
+    }
+
+    internal void CloseMain(int pid) => QuitProfile(pid, null, "the main ChatGPT");
+
+    // A row can outlive the process it represented. Never close its replacement.
+    void QuitProfile(int pid, string? folder, string label)
+    {
+        if (!chatgpt.OwnsProcess(pid, folder)) return;
+        if (!chatgpt.Quit(pid, QuitTimeout) || !chatgpt.ClosedForSync(folder)) throw DidNotQuit(label);
+        Log($"Closed {label}");
     }
 
     /// <summary>Closes every account's window. The main ChatGPT keeps running.</summary>
@@ -215,16 +231,14 @@ public sealed class AccountManager
         RequireChatGPT();
         if (chatgpt.MainPid() is int pid)
         {
-            if (chatgpt.BringForward(pid)) return;
+            // After X the hidden process still owns its view and any unsent draft.
+            if (!chatgpt.BringForward(pid)) chatgpt.LaunchMain();
+            return;
         }
-        else
-        {
-            if (ShareChats) ShareProjects();
-            if (SyncOrRestore) WithLock(() => GiveChats(new[] { MainId }, null));
-            Log("Opening the main ChatGPT");
-        }
-        // Starting it again hands over to the running copy, which shows its window even from the notification area.
-        chatgpt.LaunchMain();
+        if (ShareChats) ShareProjects();
+        if (SyncOrRestore) WithLock(() => GiveChats(new[] { MainId }, null, live: true));
+        Log("Opening the main ChatGPT");
+        chatgpt.LaunchMain(newChat: StartOnNewChat(null));
     }
 
     /// <summary>Brings an open account's window forward.</summary>
@@ -299,7 +313,7 @@ public sealed class AccountManager
         return SyncSummary(snapshot, report, enabling: false);
     });
 
-    public void SyncWhenChanged(Snapshot snapshot, int? activatedPid = null)
+    public void SyncWhenChanged(Snapshot snapshot, int? activatedPid = null, bool promptCheck = false)
     {
         if (ShareChats || (!SyncChats && !ChatSync.NeedsRestore(Layout))) return;
         long now = Environment.TickCount64;
@@ -308,7 +322,8 @@ public sealed class AccountManager
             var homes = snapshot.Accounts.Select(a => Layout.CodexHome(a.Account)).Prepend(Layout.MainCodexHome);
             string? first = !SyncChats || activatedPid is null ? null : snapshot.Main.Pid == activatedPid
                 ? MainId : snapshot.Accounts.FirstOrDefault(a => a.Pid == activatedPid)?.Id;
-            if (!monitor.Due(homes, now, activated: first != null)) return;
+            if (!monitor.Due(homes, now, activated: first != null || promptCheck)) return;
+            first = monitor.ReleasedDestination ?? first;
             var report = WithLock(() => GiveChats(null, null, live: true, first: first));
             RecordSync(report);
         }
@@ -322,7 +337,11 @@ public sealed class AccountManager
 
     public void OnWindowClosed()
     {
-        if (SyncOrRestore) WithLock(() => GiveChats(null, null));
+        if (!SyncOrRestore) return;
+        // A sender just exited. Publish to eligible open profiles too, without
+        // waiting for another file change or for the recipient to close.
+        monitor.Reset();
+        RecordSync(WithLock(() => GiveChats(null, null, live: true)));
     }
 
     static string SyncSummary(Snapshot snapshot, ChatSync.Report report, bool enabling)
@@ -344,7 +363,12 @@ public sealed class AccountManager
         if (report.Deleted > 0) message.Add($"Backed up and removed {Count(report.Deleted, "local copy", "local copies")}.");
         if (report.Restored > 0) message.Add($"Restored {Count(report.Restored, "local copy", "local copies")}.");
         if (report.Pending > 0) message.Add($"{report.Pending} changes are still waiting for recovery. See Activity Log.");
-        if (report.Deferred > 0) message.Add("Some chats are busy or unavailable. The manager will retry automatically.");
+        if (report.Deferred > 0)
+        {
+            var labels = report.BusyLocks.Values.DistinctBy(w => w.Id).Select(w => w.Label).ToList();
+            message.Add(labels.Count == 0 ? "Some chats are busy or unavailable. The manager will retry automatically."
+                : $"Waiting for {List(labels)} to release busy chats. The manager will retry automatically.");
+        }
         if (report.SidebarAdded + report.SidebarUpdated + report.SidebarRemoved > 0)
             message.Add($"Added {report.SidebarAdded} sidebar entries, updated {report.SidebarUpdated} and removed {report.SidebarRemoved}.");
         if (report.Notes.Any(n => n.StartsWith("Couldn't") || n.StartsWith("Skipped") || n.StartsWith("Didn't")))
@@ -360,7 +384,9 @@ public sealed class AccountManager
     public string DisableSync() => WithLock(() =>
     {
         SyncChats = SyncArchives = SyncDeletions = false;
+        waitingForHistory = new Dictionary<string, int>();
         monitor.Reset();
+        WaitingForLocks?.Invoke(Array.Empty<string>());
         var report = GiveChats(null, null, live: true);
         Log("Turned off sharing chats");
         return "Each window keeps the chats it has, including names, pins, sections and project assignments. Sharing has stopped."
@@ -570,7 +596,7 @@ public sealed class AccountManager
                     Log($"Gave {label} its own chats back ({report.Restored} folders from the Recycle Bin, {report.Copied} chat files copied, {report.Missing} not found)");
                 }
                 if (Directory.Exists(Layout.SharingFolder)) Repoint(account, label);
-                if (give && SyncOrRestore) GiveChats(new[] { account.Id }, null);
+                if (give && SyncOrRestore) GiveChats(new[] { account.Id }, null, live: true);
             }
         }
         catch (Exception e) when (e is not MultiException)
@@ -626,16 +652,19 @@ public sealed class AccountManager
 
     // MARK: Helpers
 
+    // Recheck after sync: the user may have started the profile during a long copy.
+    bool StartOnNewChat(string? folder) => SyncChats && !ShareChats && chatgpt.ClosedForSync(folder);
+
     /// <summary>Starts an account's own copy of ChatGPT and waits until its process shows. The lock is held by the
     /// caller.</summary>
-    void Launch(Account account, string label)
+    void Launch(Account account, string label, bool signedIn)
     {
         RequireChatGPT();
         string codexHome = Layout.CodexHome(account), data = Layout.DataFolder(account);
         Directory.CreateDirectory(codexHome);
         Directory.CreateDirectory(data);
         PrepareChats(account, label);
-        chatgpt.LaunchAccount(codexHome, data);
+        chatgpt.LaunchAccount(codexHome, data, newChat: signedIn && StartOnNewChat(data));
         var deadline = DateTime.UtcNow + LaunchTimeout;
         while (chatgpt.PidUsing(data) == null)
         {

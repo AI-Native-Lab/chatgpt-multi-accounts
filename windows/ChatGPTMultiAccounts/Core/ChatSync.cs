@@ -38,6 +38,8 @@ public static partial class ChatSync
         public int Copied, Updated, Projects, Removed, SidebarAdded, SidebarUpdated, SidebarRemoved;
         public int Renamed, ArchiveChanges, Deleted, Restored, Pins, Moved, Pending;
         public int Deferred, Histories, Layouts;
+        internal readonly Dictionary<string, Window> BusyLocks = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<(string Profile, string Thread)> WaitingForHistory = new();
         internal int CacheHits;
         /// <summary>Chats left as they were because two windows' copies went different ways (first seen this time).</summary>
         public int Conflicts => conflicted.Count;
@@ -106,6 +108,8 @@ public static partial class ChatSync
                 catch (Exception e) { report.Notes.Add($"Couldn't sync changes in {target.Window.Label}: {e.Message}"); }
             }
             changes.Save();
+            if (options.Live && options.Sharing && OperatingSystem.IsWindows())
+                foreach (var target in destinations) CompressIdleSession(target);
         }
         catch (Exception e) { report.Notes.Add($"Couldn't sync local chats: {e.Message}"); }
         finally
@@ -306,7 +310,8 @@ public static partial class ChatSync
             .Select(c => replaced[c.Id]).ToHashSet();
         var installed = new Dictionary<string, string>();
 
-        // The newest copy of each chat the others list.
+        // Prefer more finished turns within the same physical session. Use the
+        // original activity ordering for ties, segments and unindexed copies.
         var best = new Dictionary<string, (Data Source, Chat Chat, string File)>();
         foreach (var source in sources)
             foreach (var chat in source.Chats.Values)
@@ -315,10 +320,15 @@ public static partial class ChatSync
                     || changes.SkipDestination(target.Window, chat.Id)) continue;
                 // As it is now: giving a window chats earlier in this run may have changed its compressed copy.
                 if (Existing(chat.File) is not string file) continue;
-                if (!best.TryGetValue(chat.Id, out var current) ||
-                    (chat.ParentFile != null, chat.Recent, chat.Updated, Size(file)).CompareTo(
-                        (current.Chat.ParentFile != null, current.Chat.Recent, current.Chat.Updated, Size(current.File))) > 0)
-                    best[chat.Id] = (source, chat, file);
+                if (best.TryGetValue(chat.Id, out var current))
+                {
+                    long a = changes.Finished(source, chat, file);
+                    long b = changes.Finished(current.Source, current.Chat, current.File);
+                    bool comparable = a >= 0 && b >= 0 && a != b && SessionKey(file) == SessionKey(current.File);
+                    if (comparable ? a < b : (chat.ParentFile != null, chat.Recent, chat.Updated, Size(file)).CompareTo(
+                        (current.Chat.ParentFile != null, current.Chat.Recent, current.Chat.Updated, Size(current.File))) <= 0) continue;
+                }
+                best[chat.Id] = (source, chat, file);
             }
 
         var projects = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);  // key → the target's project id
@@ -386,9 +396,14 @@ public static partial class ChatSync
                     {
                         // A chat it has: the lines another window added since.
                         // A copy made while the source was writing can lack the final line even at the same timestamp.
-                        bool older = chat.Updated < own.Updated && chat.Recent <= own.Recent;
+                        long localFinished = changes.Finished(target, own, own.File);
+                        long incomingFinished = changes.Finished(source, chat, sourceFile);
+                        bool sameSession = localFinished >= 0 && incomingFinished >= 0 && SessionKey(sourceFile) == SessionKey(own.File);
+                        if (sameSession && incomingFinished < localFinished) continue;
+                        bool longer = sameSession && incomingFinished > localFinished;
+                        bool older = !longer && chat.Updated < own.Updated && chat.Recent <= own.Recent;
                         bool checkSettings = older && (!chat.Paginated || !IsPlainChat(sourceFile) || Size(sourceFile) <= Size(own.File));
-                        if (chat.Updated == own.Updated && chat.Recent <= own.Recent && IsPlainChat(sourceFile) == IsPlainChat(own.File))
+                        if (!longer && chat.Updated == own.Updated && chat.Recent <= own.Recent && IsPlainChat(sourceFile) == IsPlainChat(own.File))
                         {
                             long a = new FileInfo(sourceFile).Length, b = new FileInfo(own.File).Length;
                             if (a == b) continue;
@@ -396,6 +411,14 @@ public static partial class ChatSync
                         }
                         if (!ValidRollout(source.Window, sourceFile) || !ValidRollout(target.Window, own.File)) continue;
                         if (checkSettings && (!IsPlainChat(sourceFile) || !EndsInResumeSettings(own.File))) continue;
+                        // Loaded replicas can stay locked for a long time. Don't compare
+                        // hundreds of MB on every retry when publication cannot proceed.
+                        if (target.Window.Live && IsPlainChat(sourceFile) && IsPlainChat(own.File)
+                            && (longer || Size(sourceFile) > Size(own.File)) && !writers.Take(chat.Id))
+                        {
+                            report.WaitingForHistory.Add((target.Window.Id, chat.Id));
+                            continue;
+                        }
                         long? checkpoint = null;
                         if ((target.Window.Live || source.Window.Live || chat.Paginated) && !Live.Ready(source.Window, chat, sourceFile))
                         {
@@ -404,6 +427,17 @@ public static partial class ChatSync
                                 (checkpoint = changes.Checkpoint(source, chat, sourceFile, target, own)) == null) continue;
                         }
                         var compared = CompareContent(sourceFile, own.File);
+                        if (compared.Result == Comparison.Different && chat.Paginated && own.Paginated && !older)
+                        {
+                            if (!writers.Take(chat.Id)) continue;
+                            if (changes.RepairTail(source, chat, sourceFile, target, own, checkpoint, stillClosed, EnsureBackup))
+                            {
+                                installed[chat.Id] = own.File;
+                                conflicts.Remove(chat.Id);
+                                updated++;
+                                continue;
+                            }
+                        }
                         if (checkpoint is long limit)
                         {
                             if (compared.Result != Comparison.SourceHasMore || compared.TargetLength >= limit ||
@@ -536,6 +570,7 @@ public static partial class ChatSync
             foreach (var (key, id) in newProjects) projects[key] = id;
             target.Changed = true;
             target.Received.UnionWith(newFiles.Keys);
+            conflicts.ExceptWith(newFiles.Keys);
             foreach (var (id, file) in newFiles) installed[id] = file;
             given += newProjects.Count;
             copied += sourceCopied;

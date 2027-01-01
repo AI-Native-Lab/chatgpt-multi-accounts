@@ -72,15 +72,23 @@ public static partial class ChatSync
         {
             var fields = new List<string>();
             if (!Full || c.Archived || c.Segment || !activity.TryGetValue(c.Id, out var a)) return fields;
+            // While a turn is running, these can be hundreds of MB apart. Never
+            // reread the entire matching prefix just to decide sidebar order.
             bool Same(Chat other) => other.File != null && File.Exists(other.File) &&
+                (!IsPlainChat(other.File) || !IsPlainChat(c.File!) || Size(other.File) == Size(c.File!)) &&
                 CompareContent(other.File, c.File!).Result == Comparison.Same;
             void Set(string column, long value)
             {
                 if (d.ThreadColumns.Contains(column)) fields.Add($"{column}={value / 1000}");
                 if (d.ThreadColumns.Contains(column + "_ms")) fields.Add($"{column}_ms={value}");
             }
-            if (c.Updated < a.Updated && Same(a.Latest)) Set("updated_at", a.Updated);
-            if (c.Recent < a.Recent && Same(a.Active)) Set("recency_at", a.Recent);
+            bool? latestMatches = c.Updated < a.Updated ? Same(a.Latest) : null;
+            if (latestMatches == true) Set("updated_at", a.Updated);
+            if (c.Recent < a.Recent)
+            {
+                bool matches = a.Latest == a.Active ? latestMatches ?? Same(a.Active) : Same(a.Active);
+                if (matches) Set("recency_at", a.Recent);
+            }
             return fields;
         }
 

@@ -26,11 +26,16 @@ internal sealed class LiveSyncMonitor
 {
     long nextProbe, nextSweep;
     bool waiting;
+    IReadOnlyDictionary<string, ChatSync.Window>? busyLocks;
+    public string? ReleasedDestination { get; private set; }
     int? observed;
 
     public bool Due(IEnumerable<string> homes, long now, bool activated = false)
     {
-        if (now < nextProbe && !activated) return false;
+        // A release can arrive between ticks. Prioritize that destination without
+        // changing source selection, even if a different account just gained focus.
+        ReleasedDestination = busyLocks?.FirstOrDefault(pair => WriterReleaseWatch.Released(pair.Key)).Value?.Id;
+        if (now < nextProbe && !activated && ReleasedDestination == null) return false;
         if (now >= nextProbe) nextProbe = now + 2400;
         var hash = new HashCode();
         foreach (var home in homes)
@@ -85,8 +90,12 @@ internal sealed class LiveSyncMonitor
             }
         }
         int current = hash.ToHashCode();
-        if (observed == current && now < nextSweep && !(activated && waiting)) return false;
+        // A release alone is enough to retry even with unchanged databases.
+        // Keep the periodic sweep for inaccessible paths and missed releases.
+        if (observed == current && now < nextSweep && !(activated && waiting) &&
+            ReleasedDestination == null) return false;
         waiting = false;
+        busyLocks = null;
         observed = current;
         nextSweep = now + 45000;
         return true;
@@ -101,10 +110,18 @@ internal sealed class LiveSyncMonitor
         return true;
     }
 
-    public void Retry(long now)
+    public void Retry(long now, IReadOnlyDictionary<string, ChatSync.Window>? locks = null)
     {
         waiting = true;
+        busyLocks = locks;
         nextSweep = Math.Min(nextSweep, now + 6000);
     }
-    public void Reset() { observed = null; nextProbe = 0; waiting = false; }
+    public void Reset()
+    {
+        observed = null;
+        nextProbe = 0;
+        waiting = false;
+        busyLocks = null;
+        ReleasedDestination = null;
+    }
 }

@@ -22,11 +22,13 @@ screen height. Longer lists scroll. You can still resize the window manually.
 - **Add Account**: a new ChatGPT window opens at its sign-in screen; the main ChatGPT keeps running. Sign in there
   with the other account. If the sign-in page goes straight to an account you already use, log out on that page
   and sign in with the other one. The account shows in the list as soon as it has signed in.
-- **Open** starts a signed-in account in its own window; **Show** brings an open one forward; **Close** quits that
-  window, and the account stays signed in.
+- **Open** starts a signed-in account in its own window. **Show** brings an open one forward.
+  **Close** on a row or in the tray menu asks that profile to quit, including the main ChatGPT
+  when selected explicitly. It waits for the profile's process and helpers to exit and reports
+  a timeout without force-quitting. The account stays signed in. Other rows remain usable.
   If the window was hidden with **X**, **Show** asks ChatGPT to restore it through the same profile's launcher.
-- **Open All** starts every signed-in account, and the main ChatGPT; **Close All** quits every account's window
-  and leaves the main ChatGPT running.
+- **Open All** starts every signed-in account and the main ChatGPT. **Close All** quits the extra
+  accounts and leaves the main ChatGPT running.
 - The notification-area icon (next to the clock) lists the main ChatGPT and every account: one click opens it or
   brings it forward.
 - **Settings**: keep running in the notification area, start with Windows, open every account at startup, share local
@@ -63,9 +65,15 @@ Keep the manager running, including in the notification area. Version 0.1.1 chec
 background task about every 2.5 seconds and schedules a full check every 45 seconds. Both open and closed
 profiles participate. The footer shows the last sync check. Switching to another ChatGPT window also checks
 for changes and retries pending work, starting with that profile. You can also choose **Settings → Data → Sync Now**.
+**Show** starts a check before raising a running profile and waits at most 350 ms for that check.
+A reply notification also schedules an early check. A long sync continues in the background.
 Finish a turn before continuing the conversation on another account. A new profile first needs ChatGPT to
 create its database.
 
+- **Starting a closed profile** with **Open** or **Open All** requests the new chat screen while sharing
+  is enabled. This avoids restoring the last conversation and holding its writer lock on startup.
+  The manager passes `codex://threads/new` directly to the profile's launcher without sending a message.
+  Showing a hidden window, clicking an alert and launching ChatGPT outside the manager are unchanged.
 - **During sync**, the manager copies each missing conversation to the receiving profile. The chat file
   goes to the same place in its own folder (`sessions\YYYY\MM\DD\rollout-….jsonl`, compressed ones as they are), and
   the other window's row in the table `threads` of `state_5.sqlite` is added to its database, pointing at that copy.
@@ -82,13 +90,19 @@ create its database.
   the link, byte offset and record count before switching profiles to the continuation. If a previous turn
   lacks an end event after an interruption, a later completed turn can still sync once the native index confirms
   the turn IDs, positions and statuses. The manager leaves the interrupted turn's status unchanged.
-  Conflicting histories stay separate.
+  The repeated-prompt rule below handles conflicting completed replies.
 - **Renaming a chat** updates its local name, the name index (`session_index.jsonl`) and the sidebar.
   A new message isn't needed. If multiple profiles rename the same chat between syncs, only one name wins.
 - **A chat continued in one window** reaches the others on sync. The app appends complete lines to their copy
   when their copy is the start of it (a compressed copy is replaced by the whole chat, and kept in
-  `sharing\backups\<id>\replaced`). If two windows add to one chat, it went different ways: each keeps its own version,
-  and the activity log names it once.
+  `sharing\backups\<id>\replaced`).
+- **Different answers to the same prompt** can be reconciled automatically for indexed, plain JSONL
+  sessions. The manager checks the shared history byte for byte through the last common turn and
+  compares the first user message on both branches. A branch must have more turns, more finished
+  turns and more completed turns to replace a shorter history ending in a completed reply.
+  File size and timestamps cannot break a tie. The shorter file is verified in
+  `sharing\backups\<id>\branches` before replacement. The activity log records its name.
+  A busy recipient waits for the writer lock. Unrelated prompts and ties stay separate.
 - **Repeated imports** can have different thread IDs in each profile. The app checks the source session and the
   sequence of user and assistant messages. It keeps the longest matching history, then the oldest copy in a tie.
   Forks and conversations with different replies stay separate. A visible copy stays if its replacement is archived,
@@ -105,12 +119,27 @@ create its database.
   message index. It only appends to a matching prefix and never transfers ownership of a running task.
   Wait for the original turn to finish before sending a message on another account.
 - **Busy conversations** wait until Codex releases its writer lock in the receiving window. The manager
-  retries automatically and keeps syncing other conversations. A profile without compatible writer locks
-  receives updates when closed. The manager never restarts ChatGPT to refresh a view.
+  checks only the blocked lock files every half second and queues a retry with the released account
+  first, even if the empty lock file remains on disk. Periodic scans cover missed releases. A live update always
+  requires acquiring the writer lock again, even after a release event. A profile without compatible
+  writer locks receives updates when closed. **Sync Now** lists the accounts holding up a retry.
+  The manager never restarts ChatGPT to refresh a view.
+  To release idle threads as soon as the last client unsubscribes, set
+  [`thread_unload_delay_secs = 0`](https://learn.chatgpt.com/docs/config-file/config-reference)
+  at the top level of the relevant profile's `config.toml`. This applies to newly loaded threads.
+  ChatGPT can keep a previously viewed chat loaded for hours after you switch away. The manager
+  cannot force that window to unsubscribe or interrupt a running task.
+  A pending history update appears on the receiving account's row. A loaded sender can still
+  publish a completed reply, including large command results after its last turn. Allow the
+  receiving account to release the chat before continuing it there.
 - **Resuming the same conversation** in two windows can add different settings to each local file.
   If the prior turns match, the manager can append a completed turn to an uncompressed chat.
   Paginated indexes require matching byte offsets, so the receiving file can be backed up and replaced
-  with the verified complete copy. Different messages still count as a conflict.
+  with the verified complete copy. Other conflicts follow the repeated-prompt rule above.
+- **Continued chats** can keep syncing when ChatGPT compresses their older history. If a failed turn
+  has only late command results after its end, the manager saves that file under `backups\<id>\resumed`
+  and adopts the longer verified history with its turn index. An index conflict in one chat does
+  not block unrelated updates.
 - **Database backups** go to `%USERPROFILE%\.chatgpt-multi-accounts\sharing\backups\<id>` before changes.
   The app keeps the latest five database backups. It moves extra chat files to the `duplicates` subfolder with
   their original relative paths. Those files remain available after the database backups rotate.
@@ -142,7 +171,13 @@ Limits:
 - Continue a chat in one window at a time; one open in two windows at once may show "This is open in another app".
 - A chat started with another ChatGPT account may be refused by OpenAI when continued, if the two accounts are in
   different workspaces.
-- Each window holds a copy of every chat, so this takes disk space.
+- Each window keeps its own writable history and indexes. A lock on a single thread cannot isolate
+  profile-specific paths, read receipts or native database maintenance. Keep the profile folders separate.
+  On NTFS, you can enable Windows compression on `sessions`, `archived_sessions` and the manager's
+  `sharing\backups` folder. New files inherit compression. Live sync retries plain rollout files
+  skipped while busy, one per profile per pass, when both the session root and the containing folder
+  are marked for compression. It leaves live SQLite files alone. Profile sizes include NTFS savings.
+  To revert, clear the compression attribute on the directories and their contents with enough free space.
 - ChatGPT doesn't document its databases. A table or column this needs that isn't there is skipped, with a line in the
   activity log, and the window opens as it is.
 
@@ -156,6 +191,7 @@ generic messages. The manager does not write previews to the activity log. Click
 the issuer's existing window. For a known local conversation the manager passes its UUID to the
 running profile through the ChatGPT launcher. It verifies the profile and checks for an active
 local chat first. Generic test alerts and events without a conversation ID only raise the window.
+Showing, stacking and dismissing banners leave keyboard focus in the current window.
 Closing the account also dismisses its alerts. To test activation without sending a message,
 open an extra account and choose **Test account alert** in its menu.
 
@@ -290,6 +326,7 @@ Not ported yet: the `chatgpt-multi` command line tool and the `--demo` mode.
 ```powershell
 windows\scripts\build.ps1        # tests, then writes the EXE, ZIP, diagnostic script and checksums to windows\dist
 dotnet run --project windows\CoreTests              # the account rules against a pretend ChatGPT
+dotnet run --project windows\CoreTests -- --notice-focus  # focus, clicks and concurrent row actions on an isolated test desktop
 dotnet run --project windows\CoreTests -- --real    # adds, opens, brings forward, closes and removes two throwaway accounts
 ```
 

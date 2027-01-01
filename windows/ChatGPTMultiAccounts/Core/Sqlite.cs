@@ -95,10 +95,12 @@ public static class Sqlite
     }
 
     /// <summary>Run a write transaction. An uncommitted transaction rolls back on close.</summary>
-    public static void Write(string file, string sql)
+    public static void Write(string file, string sql) => WriteReturning(file, sql);
+
+    internal static List<object?[]> WriteReturning(string file, string sql)
     {
         if (!File.Exists(file)) throw new FileNotFoundException($"{file} isn't there.", file);
-        Run(file, sql, OpenReadWrite);
+        return Run(file, sql, OpenReadWrite);
     }
 
     /// <summary>Runs <paramref name="sql"/> on <paramref name="file"/> itself, creating it if needed. For the tests, which

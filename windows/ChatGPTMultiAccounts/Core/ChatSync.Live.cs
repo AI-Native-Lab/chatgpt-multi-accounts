@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 
 namespace ChatGPTMultiAccounts.Core;
@@ -40,9 +39,18 @@ public static partial class ChatSync
             }
         }
 
+        static bool ValidId(string id) => id.Length is > 0 and <= 100 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+
+        public static void WatchRelease(Window w, string id, Report report)
+        {
+            if (!ValidId(id)) return;
+            string path = Path.Combine(w.Home, LockDirectory, id + ".lock");
+            if (File.Exists(path)) report.BusyLocks[path] = w;
+        }
+
         public static FileStream? Acquire(Window w, string id)
         {
-            if (id.Length is 0 or > 100 || !id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')) return null;
+            if (!ValidId(id)) return null;
             string dir = Path.Combine(w.Home, LockDirectory);
             using var coordination = TryLock(Path.Combine(dir, Coordination), false);
             return coordination == null ? null : TryLock(Path.Combine(dir, id + ".lock"), true);
@@ -68,18 +76,29 @@ public static partial class ChatSync
                 using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 long length = input.Length;
                 if (length == 0) return false;
-                byte[] tail = new byte[Math.Min(length, 128 * 1024)];
-                input.Position = length - tail.Length;
-                input.ReadExactly(tail);
-                if (input.Length != length || tail[^1] != '\n') return false;
-                var lines = Encoding.UTF8.GetString(tail).Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                for (int i = lines.Length - 1; i >= (length > tail.Length ? 1 : 0); i--)
+                // Large command receipts can follow task_complete long after an
+                // answer. Only expand the read when all complete records in the
+                // previous block were harmless or the last record spans the block.
+                for (int capacity = 128 * 1024; capacity <= 8 * 1024 * 1024; capacity *= 4)
                 {
-                    using var line = JsonDocument.Parse(lines[i]);
-                    if (!line.RootElement.TryGetProperty("type", out var type) || type.GetString() != "event_msg") return false;
-                    string? kind = line.RootElement.GetProperty("payload").GetProperty("type").GetString();
-                    if (kind is "task_complete" or "turn_aborted") return true;
-                    if (kind is not ("token_count" or "thread_settings_applied" or "thread_name_updated" or "item_completed")) return false;
+                    byte[] tail = new byte[Math.Min(length, capacity)];
+                    input.Position = length - tail.Length;
+                    input.ReadExactly(tail);
+                    if (input.Length != length || tail[^1] != '\n') return false;
+                    int end = tail.Length - 1;
+                    while (end > 0)
+                    {
+                        int start = tail.AsSpan(0, end).LastIndexOf((byte)'\n') + 1;
+                        if (start == 0 && length > tail.Length) break;
+                        if (start == end) { end--; continue; }
+                        using var line = JsonDocument.Parse(tail.AsMemory(start, end - start));
+                        if (!line.RootElement.TryGetProperty("type", out var type) || type.GetString() != "event_msg") return false;
+                        string? kind = line.RootElement.GetProperty("payload").GetProperty("type").GetString();
+                        if (kind is "task_complete" or "turn_aborted") return input.Length == length;
+                        if (kind is not ("token_count" or "thread_settings_applied" or "thread_name_updated" or "item_completed")) return false;
+                        end = start - 1;
+                    }
+                    if (tail.Length == length) break;
                 }
             }
             catch (Exception e) when (e is IOException or JsonException or InvalidOperationException or KeyNotFoundException) { }
@@ -118,6 +137,7 @@ public static partial class ChatSync
             if (!window.Live || guards.ContainsKey(id)) return true;
             if (Live.Acquire(window, id) is not { } guard)
             {
+                Live.WatchRelease(window, id, report);
                 if (retry) report.Deferred++;
                 return false;
             }

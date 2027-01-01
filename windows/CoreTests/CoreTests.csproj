@@ -11,6 +11,11 @@
   <ItemGroup>
     <Compile Include="..\ChatGPTMultiAccounts\Core\*.cs" Link="Core\%(Filename)%(Extension)" />
     <Compile Include="..\ChatGPTMultiAccounts\App\AppSettings.cs" Link="App\AppSettings.cs" />
+    <Compile Include="..\ChatGPTMultiAccounts\App\AppModel.cs" Link="App\AppModel.cs" />
+    <Compile Include="..\ChatGPTMultiAccounts\App\Prompt.cs" Link="App\Prompt.cs" />
+    <Compile Include="..\ChatGPTMultiAccounts\App\NoticeWindow.cs" Link="App\NoticeWindow.cs" />
+    <Compile Include="..\ChatGPTMultiAccounts\App\Theme.cs" Link="App\Theme.cs" />
+    <EmbeddedResource Include="..\ChatGPTMultiAccounts\Resources\AppIcon.ico" LogicalName="AppIcon.ico" />
     <PackageReference Include="System.Management" Version="8.0.0" />
     <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />

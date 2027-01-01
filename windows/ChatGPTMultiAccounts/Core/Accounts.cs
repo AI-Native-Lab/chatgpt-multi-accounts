@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -92,6 +93,21 @@ public static class Files
             WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         }) + "\n");
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetCompressedFileSizeW(string file, out uint high);
+
+    // Keep logical lengths everywhere in sync. Only the profile's space estimate
+    // should take transparent filesystem compression and sparse ranges into account.
+    static long StorageSize(FileInfo file)
+    {
+        if (OperatingSystem.IsWindows() && (file.Attributes & (FileAttributes.Compressed | FileAttributes.SparseFile)) != 0)
+        {
+            uint low = GetCompressedFileSizeW(file.FullName, out uint high);
+            if (low != uint.MaxValue || Marshal.GetLastWin32Error() == 0) return ((long)high << 32) | low;
+        }
+        return file.Length;
+    }
+
     public static long FolderSize(string path)
     {
         long total = 0;
@@ -99,7 +115,7 @@ public static class Files
         {
             foreach (var f in new DirectoryInfo(path).EnumerateFiles("*", new EnumerationOptions
                      { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
-                total += f.Length;
+                total += StorageSize(f);
         }
         catch { }
         return total;

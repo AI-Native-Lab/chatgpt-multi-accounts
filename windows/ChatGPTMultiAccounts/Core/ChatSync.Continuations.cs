@@ -56,16 +56,18 @@ public static partial class ChatSync
                     string sessions = Path.Combine(owner.Window.Home, "sessions");
                     if (Junction.IsLink(sessions)) continue;
                     var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-                    foreach (string file in Directory.EnumerateFiles(sessions, "rollout-*-" + id + ".jsonl", opts))
-                        if (InSessions(owner.Window.Home, file) && !File.Exists(OtherForm(file))
-                            && !owner.Chats.Values.Any(c => c.Id != id && c.File == file)) originals.Add((owner, file));
+                    foreach (string file in Directory.EnumerateFiles(sessions, "rollout-*-" + id + ".jsonl*", opts))
+                    {
+                        // Codex compresses old parents independently of their active continuations.
+                        // Both names can remain after compression. Follow the same preference as
+                        // Existing(.jsonl), but never reconnect a thread through an ambiguous pair.
+                        if (!InSessions(owner.Window.Home, file) || SessionKey(file) != id ||
+                            owner.Chats.Values.Any(c => c.Id != id && (c.File == file || c.File == OtherForm(file)))) continue;
+                        if (File.Exists(OtherForm(file)) && (!chat.Segment || !IsPlainChat(file))) continue;
+                        originals.Add((owner, file));
+                    }
                 }
                 if (originals.Count == 0) { report.Deferred++; continue; }
-                // A receiver may still have the old rollout open for writing. Prefer
-                // the continuation's own sealed parent on ties, regardless of account
-                // order. A longer independent branch must still pass CheckAncestor.
-                var origin = originals.OrderByDescending(x => Size(x.File))
-                    .ThenByDescending(x => x.Owner == latest.Owner).First();
                 bool missing = group.Count() != data.Count || group.Any(x => !originals.Any(o => o.Owner == x.Owner));
                 var waiting = group.Where(x => !x.Chat.Segment).ToList();
                 // A loaded chat can stay locked for hours. Don't rescan every byte of
@@ -74,17 +76,33 @@ public static partial class ChatSync
                 // the next pass must verify the files before changing their paths.
                 if (!missing && waiting.Count > 0 && waiting.All(x => x.Owner.Window.Live && Live.Busy(x.Owner.Window, id)))
                 {
-                    foreach (var item in waiting) item.Chat.Segment = true;
+                    foreach (var item in waiting)
+                    {
+                        item.Chat.Segment = true;
+                        report.WaitingForHistory.Add((item.Owner.Window.Id, id));
+                        Live.WatchRelease(item.Owner.Window, id, report);
+                    }
                     report.Deferred += waiting.Count;
                     waiting.Clear();
                 }
                 bool switching = missing || waiting.Count > 0;
+                // Compare uncompressed lengths only when switching to a new segment.
+                // Already connected replicas need no decompression on each live scan.
+                long ParentSize(string file)
+                {
+                    if (!switching || IsPlainChat(file)) return Size(file);
+                    using var stream = OpenContent(file);
+                    return Drain(stream);
+                }
+                var origin = originals.OrderByDescending(x => ParentSize(x.File))
+                    .ThenByDescending(x => x.Owner == latest.Owner).First();
                 if (switching)
                 {
-                    using var prior = new FileStream(origin.File, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    if (File.Exists(OtherForm(origin.File))) { report.Deferred++; continue; }
+                    using var prior = VerificationStream(origin.File, FileShare.Read);
+                    using var input = VerificationStream(path, FileShare.ReadWrite | FileShare.Delete);
                     input.Position = link.HeaderLength - 1;
-                    if (!IsPlainChat(path) || prior.Length < link.Offset || !CheckAncestor(prior, id, link, out var interrupted) ||
+                    if (prior.Length < link.Offset || !CheckAncestor(prior, id, link, out var interrupted) ||
                         input.ReadByte() != '\n' || !CompleteContinuation(input, link, latest.Owner.Window.Home, key, interrupted) ||
                         (interrupted && origin.Owner != latest.Owner) ||
                         originals.Any(o => o != origin &&
@@ -107,13 +125,29 @@ public static partial class ChatSync
                     if (existing.File != null) owner.Parents[id] = existing.File;
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ZstdSharp.ZstdException
                 or KeyNotFoundException or FormatException or ArgumentException)
             {
                 report.Deferred++;
                 report.Notes.Add($"Couldn't verify a local continuation: {e.Message}");
             }
         }
+    }
+
+    // The byte offsets and ordinals in history_base always refer to the uncompressed rollout.
+    static FileStream VerificationStream(string file, FileShare share)
+    {
+        if (IsPlainChat(file)) return new FileStream(file, FileMode.Open, FileAccess.Read, share);
+        using var source = OpenContent(file);
+        var copy = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose);
+        try
+        {
+            source.CopyTo(copy);
+            copy.Position = 0;
+            return copy;
+        }
+        catch { copy.Dispose(); throw; }
     }
 
     static bool EnsureParent(Data target, Chat chat, List<Action> undo)

@@ -1,4 +1,6 @@
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using ChatGPTMultiAccounts.Core;
 
 namespace ChatGPTMultiAccounts.App;
@@ -14,6 +16,47 @@ internal sealed class NoticeWindow : Form
     readonly Font glyphs = new("Segoe Fluent Icons", 9.5f);
     readonly Font subject = new("Segoe UI Semibold", 10.5f);
     protected override bool ShowWithoutActivation => true;
+    const int WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOOLWINDOW = 0x80;
+    const int WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3;
+    const uint SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010;
+    static readonly IntPtr HWND_TOPMOST = new(-1);
+
+    // ShowWithoutActivation covers only Show(). Also protect handle recreation,
+    // mouse activation (including hover-to-focus) and stacking multiple alerts.
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            return cp;
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_MOUSEACTIVATE)
+        {
+            m.Result = MA_NOACTIVATE; // Deliver the click without activating the banner.
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+    internal void Place(int x, int y) =>
+        SetWindowPos(Handle, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+
+    sealed class BannerButton : Button
+    {
+        public BannerButton()
+        {
+            TabStop = false;
+            SetStyle(ControlStyles.Selectable, false);
+        }
+    }
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
@@ -75,7 +118,6 @@ internal sealed class NoticeWindow : Form
         StartPosition = FormStartPosition.Manual;
         Location = new(-10000, -10000);
         ShowInTaskbar = false;
-        TopMost = true;
         DoubleBuffered = true;
         BackColor = content.Surface == null ? Theme.Card : ColorTranslator.FromHtml(content.Surface);
         ForeColor = TextColor(BackColor, content.Ink == null ? Theme.Text : ColorTranslator.FromHtml(content.Ink));
@@ -106,7 +148,7 @@ internal sealed class NoticeWindow : Form
 
         Button Command(string name, string glyph, int x)
         {
-            var button = new Button
+            var button = new BannerButton
             {
                 Bounds = new(x, 6, 32, 30), FlatStyle = FlatStyle.Flat, Text = glyph, AccessibleName = name,
                 Font = glyphs, Cursor = Cursors.Default, ForeColor = ForeColor, BackColor = BackColor

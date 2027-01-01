@@ -7,6 +7,7 @@ using ChatGPTMultiAccounts.App;
 using ChatGPTMultiAccounts.Core;
 
 if (args.Contains("--real")) return RealChatGPT.Run();
+if (args.Contains("--notice-focus")) return NoticeFocusTests.Run();
 
 int failures = 0, passed = 0;
 void Check(bool ok, string what)
@@ -37,6 +38,38 @@ fake.MainRunning = true;
 try
 {
     Console.WriteLine("Reading");
+    string usageHome = Path.Combine(root, "profile space");
+    string usageFolder = Path.Combine(usageHome, "sessions");
+    Directory.CreateDirectory(usageFolder);
+    string sample = Path.Combine(usageFolder, "rollout-sample.jsonl");
+    File.WriteAllText(sample, new string('x', 1024 * 1024));
+    long logicalBytes = new FileInfo(sample).Length;
+    Check(Files.FolderSize(usageFolder) == logicalBytes || new FileInfo(sample).Attributes.HasFlag(FileAttributes.Compressed),
+        "regular session files count toward the profile size");
+    if (OperatingSystem.IsWindows() && new DriveInfo(Path.GetPathRoot(usageFolder)!).DriveFormat == "NTFS")
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "compact.exe"))
+        {
+            ArgumentList = { "/c", "/q", usageFolder }, CreateNoWindow = true, UseShellExecute = false,
+        };
+        using var compact = System.Diagnostics.Process.Start(start)!;
+        compact.WaitForExit();
+        if (new DirectoryInfo(usageFolder).Attributes.HasFlag(FileAttributes.Compressed) &&
+            !new FileInfo(sample).Attributes.HasFlag(FileAttributes.Compressed))
+        {
+            var spaceProfile = new ChatSync.Window("sample", "sample", usageHome, false);
+            string locks = Path.Combine(usageHome, "thread-writer-locks");
+            Directory.CreateDirectory(locks);
+            File.WriteAllText(Path.Combine(locks, ".coordination.lock"), "");
+            using (var held = File.Create(Path.Combine(locks, "sample.lock")))
+                Check(!ChatSync.CompressIfIdle(spaceProfile, "sample", sample), "skip NTFS compression while a chat is busy");
+            Check(ChatSync.CompressIfIdle(spaceProfile, "sample", sample) && Files.FolderSize(usageFolder) < logicalBytes &&
+                new FileInfo(sample).Length == logicalBytes &&
+                File.ReadAllText(sample) == new string('x', 1024 * 1024),
+                "profile size counts NTFS compression without changing logical chat bytes or offsets");
+            Check(!ChatSync.CompressIfIdle(spaceProfile, "sample", sample), "skip previously compressed sessions");
+        }
+    }
     var snap = manager.Snapshot();
     Check(snap.Main.Running && snap.Main.SignIn?.Email == "me@example.com", "main is running, signed in to me@example.com");
     Check(snap.Main.SignIn?.PlanName == "Plus", "plan read from the ID token");
@@ -117,6 +150,20 @@ try
     Check(snap.OpenCount == 3 && fake.MainRunning, $"Open All opens the main ChatGPT and both accounts ({all})");
     Check(manager.OpenAll().Contains("already open"), "Open All again has nothing to do");
 
+    manager.CloseMain(snap.Main.Pid!.Value + 1);
+    Check(fake.MainRunning && snap.OpenAccounts.Count == 2, "stale main Close cannot quit a different process");
+    fake.AllowMainQuit = true;
+    manager.CloseMain(snap.Main.Pid!.Value);
+    Check(!fake.MainRunning && manager.Snapshot().OpenAccounts.Count == 2, "explicit main Close leaves the additional accounts open");
+    fake.MainRunning = true;
+    fake.AllowMainQuit = false;
+    var stale = manager.Find("Work");
+    manager.CloseAccount(stale);
+    manager.Open("Work");
+    manager.CloseAccount(stale);
+    Check(manager.Find("Work").IsOpen && manager.Find("Work").Pid != stale.Pid,
+        "a late Close does not stop a replacement process for the same account");
+
     fake.Stuck.Add(layout.DataFolder(unnamed));
     Throws(() => manager.CloseAll(), "didn't quit", "a copy that doesn't quit is reported");
     fake.Stuck.Clear();
@@ -167,6 +214,53 @@ try
 
     using (new FileStream(layout.LockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         Throws(() => manager.Add("Busy"), "already running", "a change while another runs is refused");
+
+    Console.WriteLine("Shared profiles start without restoring an idle chat");
+    var launchLayout = new Layout
+    {
+        Home = Path.Combine(root, "startup test"), MainData = Path.Combine(root, "primary data"),
+        MainCodexHome = Path.Combine(root, "primary home"), Launcher = Environment.ProcessPath
+    };
+    var startup = new FakeChatGPT(launchLayout);
+    var starter = new AccountManager(launchLayout, startup) { LaunchSpacing = TimeSpan.Zero, SyncChats = true };
+    var profile = starter.Add("First sign-in");
+    string profileData = launchLayout.DataFolder(profile), profileHome = launchLayout.CodexHome(profile);
+    Check(!startup.NewChatRequests.Single(), "adding an account preserves normal sign-in");
+    Fake.SignIn(profileHome, "profile@example.test", "login", "workspace", "plus");
+    starter.CloseAll();
+    starter.OpenAll();
+    Check(startup.NewChatRequests.SequenceEqual(new[] { false, true, true }),
+        "Open All starts both the main and an additional shared profile at a new chat");
+    int extraPid = startup.PidUsing(profileData)!.Value;
+    startup.Hidden.Add(extraPid);
+    startup.Hidden.Add(startup.MainPid()!.Value);
+    starter.OpenMain();
+    starter.Open(profile.Id);
+    Check(starter.FocusNotification(extraPid, profile) && starter.FocusNotification(startup.MainPid()!.Value, null)
+        && startup.NewChatRequests.Skip(3).SequenceEqual(new[] { false, false, false, false }),
+        "restoring hidden windows and activating alerts leave the current conversation alone");
+    starter.CloseAll();
+    startup.MainRunning = false;
+    starter.OpenMain();
+    starter.Open(profile.Id);
+    Check(startup.NewChatRequests.TakeLast(2).All(x => x), "individual cold launches suppress session restoration");
+    starter.CloseAll();
+    startup.MainRunning = false;
+    starter.SyncChats = false;
+    starter.OpenAll();
+    Check(startup.NewChatRequests.TakeLast(2).All(x => !x), "turning off sharing restores the default startup behavior");
+    var windowsLauncher = new SystemChatGPTControl(launchLayout);
+    var mainStart = windowsLauncher.LaunchInfo(newChat: true);
+    var otherStart = windowsLauncher.AccountLaunch(profileHome, profileData, newChat: true);
+    Check(!mainStart.UseShellExecute && mainStart.ArgumentList.SequenceEqual(new[] { "codex://threads/new" }) &&
+        !mainStart.Environment.ContainsKey(ChatGPTApp.CodexHomeVariable), "the main launcher gets only a prompt-free new chat route");
+    Check(!otherStart.UseShellExecute && otherStart.Environment[ChatGPTApp.CodexHomeVariable] == profileHome &&
+        otherStart.Environment[ChatGPTApp.UserDataVariable] == profileData &&
+        otherStart.ArgumentList.SequenceEqual(new[] { "--user-data-dir=" + profileData, "codex://threads/new" }),
+        "the account-specific launcher keeps its profile and passes the route as a separate argument");
+    Check(windowsLauncher.LaunchInfo().ArgumentList.Count == 0 &&
+        windowsLauncher.AccountLaunch(profileHome, profileData).ArgumentList.Count == 1,
+        "ordinary activation does not insert a new chat ahead of alert navigation");
 }
 finally
 {
@@ -1120,6 +1214,50 @@ try
         "recovery finishes after closing the other profile and preserves the user's own archive");
 
     Console.WriteLine("Live sync with open profiles and writer contention");
+    {
+        var testLayout = new Layout { Home = Path.Combine(root5, "handoff"), MainCodexHome = Path.Combine(root5, "white") };
+        var secondary = new Account { Id = "writer" };
+        string destination = testLayout.MainCodexHome, sender = testLayout.CodexHome(secondary);
+        foreach (var home in new[] { destination, sender })
+        {
+            Directory.CreateDirectory(home);
+            Db(home);
+            Put(home, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+        }
+        Registry.Save([secondary], testLayout.AccountsFile);
+        var handoffApp = new FakeChatGPT(testLayout) { MainRunning = true };
+        handoffApp.Running[testLayout.DataFolder(secondary)] = 1700;
+        var handoff = new AccountManager(testLayout, handoffApp) { SyncChats = true };
+        const string conversation = "local-update";
+        string initialReply = Event("task_complete", "first");
+        string extension = Event("user_message", "next") + Event("task_complete", "second");
+        Put(destination, R(conversation), initialReply);
+        Row(destination, conversation, R(conversation), 1000);
+        Put(sender, R(conversation), initialReply + extension);
+        Row(sender, conversation, R(conversation), 2000);
+        using (LockFile(LockPath(sender, conversation)))
+        {
+            using (LockFile(LockPath(destination, conversation)))
+            {
+                handoff.SyncWhenChanged(handoff.Snapshot());
+                Check(handoff.WaitingChats("main") == 1 && handoff.WaitingChats("writer") == 0 &&
+                      Text(Path.Combine(destination, R(conversation))) == initialReply,
+                    "the waiting indicator belongs to the blocked receiver only");
+            }
+            handoff.SyncWhenChanged(handoff.Snapshot(), handoffApp.MainPid());
+            Check(handoff.WaitingChats("main") == 0 && Text(Path.Combine(destination, R(conversation))) == initialReply + extension,
+                "returning to the receiver catches up while the sender is still loaded");
+            File.AppendAllText(Path.Combine(sender, R(conversation)), extension);
+            handoff.SyncWhenChanged(handoff.Snapshot(), promptCheck: true);
+            Check(Text(Path.Combine(destination, R(conversation))) == initialReply + extension + extension,
+                "reply notices bypass the normal polling interval");
+        }
+        File.AppendAllText(Path.Combine(sender, R(conversation)), extension);
+        handoffApp.Running.Clear();
+        handoff.OnWindowClosed();
+        Check(Text(Path.Combine(destination, R(conversation))) == Text(Path.Combine(sender, R(conversation))) && handoffApp.MainRunning,
+            "a close event immediately publishes outstanding history to an open receiver");
+    }
     var liveRoot = new Layout { Home = Path.Combine(root5, "running") };
     var running = new[] { "main", "other" }.Select(id =>
         new ChatSync.Window(id, id, Path.Combine(liveRoot.Home, id), false)).ToArray();
@@ -1173,25 +1311,60 @@ try
     using (LockFile(LockPath(local, "common")))
     {
         Check(LiveSync().Deferred > 0 && !Ids(remote).Contains("common"), "an unfinished turn in a live source stays private until complete");
-        File.AppendAllText(ChatPath(local, "common"), Event("task_complete", "") + Event("item_completed", ""));
+        File.AppendAllText(ChatPath(local, "common"), Event("task_complete", "") + Event("item_completed", new string('x', 175000)));
         using (LockFile(LockPath(remote, "common")))
             Check(LiveSync().Deferred > 0 && !Ids(remote).Contains("common"), "a target writer lock prevents inserting a chat");
         var firstLive = LiveSync();
         Check(firstLive.Copied == 1 && Ids(remote).Contains("common") && SidebarIds(liveCatalog).Contains("common")
-            && Text(ChatPath(local, "common")) == Text(ChatPath(remote, "common")), "an idle loaded source can publish to an open profile and its sidebar");
+            && Text(ChatPath(local, "common")) == Text(ChatPath(remote, "common")), "a locked source can publish a reply followed by a large tool result to an open profile and sidebar");
     }
     Check(Sqlite.ReadOnly(Database(remote), "PRAGMA integrity_check").Single()[0] as string == "ok" &&
         Directory.GetFiles(Path.Combine(liveRoot.SharingFolder, "backups", "other"), "state_5-*.sqlite")
             .All(f => (string?)Sqlite.ReadOnly(f, "PRAGMA integrity_check").Single()[0] == "ok"), "WAL database and its online backups are consistent");
     string initial = Text(ChatPath(remote, "common"));
+    var releaseMonitor = new LiveSyncMonitor();
+    using var releaseSignal = new AutoResetEvent(false);
+    using var releaseWatch = new WriterReleaseWatch(() => releaseSignal.Set());
     using (LockFile(LockPath(remote, "common")))
     {
         File.AppendAllText(ChatPath(local, "common"), Event("user_message", "new") + Event("task_complete", ""));
         Sqlite.Execute(Database(local), "UPDATE threads SET name='Live name',is_pinned=0");
         Chat(local, "other-chat", longer, 1000, first: "different");
-        Check(LiveSync().Deferred > 0 && Text(ChatPath(remote, "common")) == initial && ReadName(remote) == "Initial" &&
+        var blockedSync = LiveSync();
+        Check(blockedSync.Deferred > 0 && Text(ChatPath(remote, "common")) == initial && ReadName(remote) == "Initial" &&
             Ids(remote).Contains("other-chat"), "a busy target blocks only its own conversation while other chats sync");
+        releaseMonitor.Due(roots, 1);
+        releaseMonitor.Retry(2, blockedSync.BusyLocks);
+        releaseWatch.Update(blockedSync.BusyLocks.Keys);
+        Check(blockedSync.BusyLocks.ContainsKey(LockPath(remote, "common")) &&
+            blockedSync.WaitingForHistory.SetEquals([("other", "common")]) && !releaseMonitor.Due(roots, 2501),
+            "watch only the blocked recipient without repeatedly starting a full sync");
+        using (LockFile(LockPath(remote, "unrelated"))) { }
+        File.Delete(LockPath(remote, "unrelated"));
+        Check(!releaseSignal.WaitOne(150), "an unrelated unload does not wake the sync queue");
     }
+    Check(releaseSignal.WaitOne(3000) && File.Exists(LockPath(remote, "common")) && releaseMonitor.Due(roots, 2502) &&
+        releaseMonitor.ReleasedDestination == "other" && !releaseMonitor.Due(roots, 2503),
+        "unlocking a retained empty file wakes sync before the next scan and prioritizes the released recipient once");
+    File.Delete(LockPath(remote, "common"));
+    releaseWatch.Update(new[] { LockPath(remote, "common") });
+    Check(releaseSignal.WaitOne(3000), "catch a release between the failed write and watcher setup");
+    using (LockFile(LockPath(remote, "common")))
+    {
+        releaseWatch.Update(new[] { LockPath(remote, "common") });
+        File.Move(LockPath(remote, "common"), LockPath(remote, "renamed"));
+        Check(releaseSignal.WaitOne(3000), "renaming a watched file also wakes the sync queue");
+    }
+    using (LockFile(LockPath(remote, "common")))
+    {
+        releaseWatch.Update(new[] { LockPath(remote, "common") });
+        Check(!releaseSignal.WaitOne(620), "a retained exclusive writer cannot cause repeated wake-ups");
+        releaseWatch.Update(Array.Empty<string>());
+    }
+    Check(!releaseSignal.WaitOne(620), "stopping sharing cancels the fast release check");
+    using (LockFile(LockPath(remote, "common")))
+        Check(LiveSync().Deferred > 0 && Text(ChatPath(remote, "common")) == initial,
+            "a writer that reopened the thread before the retry is still protected");
     Check(LiveSync().Updated == 1 && ReadName(remote) == "Live name" && (long?)Get(remote, "common")![5] == 0 &&
         Text(ChatPath(local, "common")) == Text(ChatPath(remote, "common")), "release of a lock enables an automatic retry including messages, names and pins");
     var clean = LiveSync();
@@ -1472,18 +1645,207 @@ try
         Repair();
         Check(Text(received) == firstPart, "a cursor inside a record is rejected");
         Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={bytesNow} WHERE thread_id='{streaming}';");
-        Repair();
+        bool advancedDuringSync = false;
+        var moving = ChatSync.Run(repairLayout, pair, [pair[1].Id], progress: phase =>
+        {
+            if (advancedDuringSync || !phase.StartsWith("Giving ")) return;
+            advancedDuringSync = true;
+            File.AppendAllText(activeSource, Event("token_count", ""));
+            bytesNow = new FileInfo(activeSource).Length;
+            Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={bytesNow},next_rollout_ordinal=6 WHERE thread_id='{streaming}';");
+        }, options: liveOptions);
+        Check(advancedDuringSync && moving.Histories > 0 && Text(received) == Text(activeSource),
+            "an advancing source between observation and backup publishes the newer committed message and index together");
         Check(Text(received) == Text(activeSource) && Repair().Histories == 0, "an additional indexed assistant message arrives before completion without a loop");
         File.AppendAllText(activeSource, Event("token_count", ""));
-        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=6 WHERE thread_id='{streaming}';");
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=7 WHERE thread_id='{streaming}';");
         Repair();
         Check(new FileInfo(received).Length == bytesNow, "token events alone do not trigger intermediate publication");
         File.AppendAllText(activeSource, Event("task_complete", ""));
-        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=7 WHERE thread_id='{streaming}';" +
+        Sqlite.Execute(HistoryFile(primary), $"UPDATE thread_history_projection_state SET next_rollout_byte_offset={new FileInfo(activeSource).Length},next_rollout_ordinal=8 WHERE thread_id='{streaming}';" +
             $"UPDATE thread_turns SET status='completed' WHERE thread_id='{streaming}';");
         Repair();
         Check(Text(received) == Text(activeSource) && (string?)Sqlite.ReadOnly(HistoryFile(replica),
             $"SELECT status FROM thread_turns WHERE thread_id='{streaming}'")[0][0] == "completed", "the final answer replaces the in-progress status");
+    }
+
+    Console.WriteLine("Compressed parents, independent index guards and late command results");
+    {
+        var rescueLayout = new Layout { Home = Path.Combine(root5, "tail-repair") };
+        var tailPeers = new[] { "main", "receiver" }.Select(id =>
+            new ChatSync.Window(id, id, Path.Combine(rescueLayout.Home, id), false)).ToArray();
+        string senderHome = tailPeers[0].Home, receiverHome = tailPeers[1].Home;
+        foreach (var w in tailPeers)
+        {
+            Directory.CreateDirectory(w.Home);
+            Db(w.Home);
+            Sqlite.Execute(Database(w.Home), "ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';");
+            Put(w.Home, Path.Combine("thread-writer-locks", ".coordination.lock"), "");
+            Sqlite.Execute(HistoryFile(w.Home),
+                "CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_byte_offset INTEGER,next_rollout_ordinal INTEGER);" +
+                "CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,rollout_ordinal INTEGER,rollout_end_byte_offset INTEGER,rollout_end_ordinal INTEGER,PRIMARY KEY(thread_id,turn_id));" +
+                "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,turn_id TEXT,item_type TEXT,rollout_ordinal INTEGER,PRIMARY KEY(thread_id,item_id));" +
+                "CREATE TABLE thread_realtime_items(thread_id TEXT,item_id TEXT,PRIMARY KEY(thread_id,item_id));");
+            PutCompressed(w.Home, rollout, ancestor + abandoned);
+            Row(w.Home, tid, w == tailPeers[0] ? continuation : rollout, w == tailPeers[0] ? 9000 : 1000);
+        }
+        ChatSync.Report Rescue() => ChatSync.Run(rescueLayout, tailPeers, options: liveOptions);
+        PutCompressed(senderHome, continuation, segment);
+        Check(Rescue().Updated == 1 && Content(Path.Combine(receiverHome, continuation + ".zst")) == segment,
+            "an older profile can reconnect to a compressed segment after validating the compressed ancestor");
+        File.Delete(Path.Combine(senderHome, continuation + ".zst"));
+        string advanced = segment + Event("task_started", "") + Event("task_complete", "");
+        Put(senderHome, continuation, advanced);
+        Check(Rescue().Updated == 1 && Text(Path.Combine(receiverHome, continuation)) == advanced,
+            "a compressed parent and a compressed replica do not hide an extended segment");
+        Put(receiverHome, rollout, ancestor + abandoned);
+        advanced += Event("task_started", "") + Event("task_complete", "");
+        Put(senderHome, continuation, advanced);
+        Check(Rescue().Updated == 1 && Text(Path.Combine(receiverHome, continuation)) == advanced,
+            "already connected segments keep updating while both parent encodings exist");
+
+        string Send(string id, string type, string turn) => JsonSerializer.Serialize(new
+        {
+            type = "event_msg", payload = new { type, thread_id = id, turn_id = turn, item = new { type = "CommandExecution" } }
+        }) + "\n";
+        static int Bytes(string text) => Encoding.UTF8.GetByteCount(text);
+        string Failed(string id) => JsonSerializer.Serialize(new { type = "session_meta", payload = new { id } }) + "\n" +
+            Send(id, "task_started", "old") + JsonSerializer.Serialize(new { type = "event_msg",
+                payload = new { type = "task_complete", turn_id = "old", error = new { code = "failed" } } }) + "\n";
+        string Completed(string id) => Failed(id) + Send(id, "task_started", "new") + Response("assistant", "recovered") +
+            Send(id, "task_complete", "new");
+        void Diverge(string id, string tail, bool interrupted = false)
+        {
+            foreach (var w in tailPeers)
+            {
+                bool latest = w == tailPeers[0];
+                string file = latest ? Completed(id) : Failed(id) + tail;
+                int lines = file.Count(c => c == '\n');
+                Put(w.Home, R(id), file);
+                Row(w.Home, id, R(id), latest ? 9000 : 1000);
+                Sqlite.Execute(HistoryFile(w.Home),
+                    $"INSERT INTO thread_history_projection_state VALUES('{id}',{Bytes(file)},{lines});" +
+                    (latest || !interrupted ? $"INSERT INTO thread_turns VALUES('{id}','old','failed',1,{Bytes(Failed(id))},2);" : "") +
+                    (latest ? $"INSERT INTO thread_turns VALUES('{id}','new','completed',3,{Bytes(file)},5);" +
+                        $"INSERT INTO thread_items VALUES('{id}','answer','new','agentMessage',4);"
+                        : interrupted ? $"INSERT INTO thread_turns VALUES('{id}','stop','interrupted',3,{Bytes(file)},{lines - 1});" +
+                        $"INSERT INTO thread_items VALUES('{id}','question','stop','userMessage',4);"
+                        : $"INSERT INTO thread_items VALUES('{id}','late','old','commandExecution',3);"));
+            }
+        }
+        string failedId = Guid.NewGuid().ToString();
+        string result = Send(failedId, "item_completed", "old");
+        Diverge(failedId, result);
+        string failedPath = Path.Combine(receiverHome, R(failedId));
+        using (LockFile(LockPath(receiverHome, failedId)))
+            Check(Rescue().Deferred > 0 && Text(failedPath) == Failed(failedId) + result, "late command repair respects a live writer");
+        Sqlite.Execute(HistoryFile(receiverHome), "CREATE TRIGGER reject_tail BEFORE DELETE ON thread_items BEGIN SELECT RAISE(ABORT,'busy'); END;");
+        Check(Rescue().Updated == 0 && Text(failedPath) == Failed(failedId) + result &&
+            Sqlite.ReadOnly(HistoryFile(receiverHome), "SELECT * FROM thread_items WHERE item_id='late'").Count == 1,
+            "a failed index transaction restores the exact former rollout");
+        Sqlite.Execute(HistoryFile(receiverHome), "DROP TRIGGER reject_tail;");
+        Check(Rescue().Updated == 1 && Text(failedPath) == Completed(failedId) &&
+            Sqlite.ReadOnly(HistoryFile(receiverHome), "SELECT item_id FROM thread_items").Single()[0] as string == "answer",
+            "late command receipts after failure give way to a verified continuation and its index");
+        string independent = Guid.NewGuid().ToString(), wrong = Guid.NewGuid().ToString();
+        Diverge(independent, Response("assistant", "different answer"));
+        Diverge(wrong, Send(wrong, "item_completed", "unrelated"));
+        Check(Rescue().Updated == 0 && Text(Path.Combine(receiverHome, R(independent))).Contains("different answer") &&
+            Text(Path.Combine(receiverHome, R(wrong))).Contains("unrelated"), "different replies and unrelated commands stay separate");
+
+        string stopped = Guid.NewGuid().ToString();
+        string stoppedTail = Send(stopped, "task_started", "stop") + Response("user", "continue") + Send(stopped, "turn_aborted", "stop");
+        Diverge(stopped, stoppedTail, interrupted: true);
+        string pending = Path.Combine(ChatSync.StateFolder(rescueLayout), "approved", $"receiver-{stopped}.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(pending)!);
+        static string Digest(string text) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        void Approve(string localText) => File.WriteAllText(pending, JsonSerializer.Serialize(new
+        {
+            Turn = "stop", LocalHash = Digest(localText), IncomingHash = Digest(Completed(stopped)), IncomingBytes = Bytes(Completed(stopped))
+        }));
+        Check(Rescue().Updated == 0, "an unanswered interruption still needs an explicit resolution");
+        Approve("wrong revision");
+        Check(Rescue().Updated == 0, "a resolution for a different file cannot discard a message");
+        Approve(Failed(stopped) + stoppedTail);
+        Check(Rescue().Updated == 1 && !File.Exists(pending) && Text(Path.Combine(receiverHome, R(stopped))) == Completed(stopped),
+            "an exact one-time decision selects the verified longer branch");
+
+        foreach (var id in new[] { "safe", "changed" })
+        {
+            string key = Guid.NewGuid().ToString();
+            foreach (var w in tailPeers)
+            {
+                string data = Completed(key);
+                Put(w.Home, R(key), data);
+                Row(w.Home, key, R(key), 1000);
+                Sqlite.Execute(HistoryFile(w.Home), $"INSERT INTO thread_history_projection_state VALUES('{key}',{Bytes(data)},6);" +
+                    $"INSERT INTO thread_turns VALUES('{key}','{(id == "changed" && w == tailPeers[1] ? "local" : "same")}','completed',3,{Bytes(data)},5);" +
+                    (w == tailPeers[0] ? $"INSERT INTO thread_items VALUES('{key}','{id}','same','agentMessage',4);" : ""));
+            }
+        }
+        var batchRepair = Rescue();
+        Check(batchRepair.Histories == 1 && batchRepair.Deferred > 0 &&
+            Sqlite.ReadOnly(HistoryFile(receiverHome), "SELECT item_id FROM thread_items WHERE item_id IN ('safe','changed')").Single()[0] as string == "safe",
+            "a conflicting turn cannot block an unrelated repair from the same source");
+
+        Console.WriteLine("Repeated prompts with independent completed replies");
+        foreach (var w in tailPeers)
+            Sqlite.Execute(HistoryFile(w.Home), "ALTER TABLE thread_items ADD COLUMN item_json TEXT;");
+        string RetryCase(string scenario)
+        {
+            string id = Guid.NewGuid().ToString();
+            foreach (var w in tailPeers)
+            {
+                bool donor = w == tailPeers[0];
+                string shared = Failed(id);
+                if (!donor && scenario == "other-prefix") shared = shared.Replace("failed", "edited");
+                string branchId = donor ? "second" : "first";
+                string prompt = !donor && scenario == "other-prompt" ? "unrelated" : "continue";
+                string reply = donor ? "short" : new string('a', 2500);
+                string body = shared + Send(id, "task_started", branchId) + Response("user", prompt) +
+                    Response("assistant", reply) + Send(id, "task_complete", branchId);
+                bool extra = donor && scenario != "tie";
+                string full = extra ? body + Send(id, "task_started", "follow") + Response("assistant", "next") +
+                    Send(id, "task_complete", "follow") : body;
+                string content = Sqlite.Quote(JsonSerializer.Serialize(new { content = new[] { new { text = prompt } } }));
+                Put(w.Home, R(id), full);
+                Row(w.Home, id, R(id), donor ? 2000 : 9000);
+                Sqlite.Execute(HistoryFile(w.Home),
+                    $"INSERT INTO thread_history_projection_state VALUES('{id}',{Bytes(full)},{(extra ? 10 : 7)});" +
+                    $"INSERT INTO thread_turns VALUES('{id}','common','failed',1,{Bytes(shared)},2)," +
+                    $"('{id}','{branchId}','completed',3,{Bytes(body)},6);" +
+                    $"INSERT INTO thread_items VALUES('{id}','{branchId}-q','{branchId}','userMessage',4,{content})," +
+                    $"('{id}','{branchId}-a','{branchId}','agentMessage',5,'{{}}');" +
+                    (extra ? $"INSERT INTO thread_turns VALUES('{id}','follow','completed',7,{Bytes(full)},9);" +
+                        $"INSERT INTO thread_items VALUES('{id}','reply','follow','agentMessage',8,'{{}}');" : ""));
+            }
+            return id;
+        }
+        string retryId = RetryCase("longer");
+        var protectedRetries = new[] { RetryCase("tie"), RetryCase("other-prompt"), RetryCase("other-prefix") };
+        string oldFile = Path.Combine(receiverHome, R(retryId));
+        string priorBody = Text(oldFile);
+        using (LockFile(LockPath(receiverHome, retryId)))
+        {
+            Rescue();
+            Check(Text(oldFile) == priorBody, "a completed retry never replaces an open recipient");
+        }
+        Sqlite.Execute(HistoryFile(receiverHome), $"CREATE TRIGGER reject_retry BEFORE DELETE ON thread_items " +
+            $"WHEN OLD.thread_id='{retryId}' BEGIN SELECT RAISE(ABORT,'busy'); END;");
+        Rescue();
+        Check(Text(oldFile) == priorBody, "an index failure restores the original branch");
+        Sqlite.Execute(HistoryFile(receiverHome), "DROP TRIGGER reject_retry;");
+        Rescue();
+        Check(Text(oldFile) == Text(Path.Combine(senderHome, R(retryId))) && Text(oldFile) != priorBody &&
+            Sqlite.ReadOnly(HistoryFile(receiverHome), $"SELECT turn_id FROM thread_turns WHERE thread_id='{retryId}' ORDER BY rollout_ordinal")
+                .Select(r => r[0]).SequenceEqual(new[] { "common", "second", "follow" }),
+            "more finished turns win even when the file is smaller and its timestamp older");
+        string branches = Path.Combine(rescueLayout.SharingFolder, "backups", "receiver", "branches");
+        Check(Directory.Exists(branches) && Directory.GetFiles(branches, retryId + "-*.jsonl") is [string preserved] && Text(preserved) == priorBody,
+            "the exact shorter history is recoverable");
+        Rescue();
+        Check(protectedRetries.All(id => Text(Path.Combine(receiverHome, R(id))).Contains(new string('a', 2500))) &&
+            Text(oldFile) == Text(Path.Combine(senderHome, R(retryId))), "ties, unrelated prompts and changed prefixes remain separate without ping-pong");
     }
 
     Console.WriteLine("Native notification routing");
@@ -2062,6 +2424,8 @@ sealed class FakeChatGPT : IChatGPTControl
     const int MainPidValue = 999;
 
     public bool MainRunning { get; set; }
+    public bool AllowMainQuit;
+    public Action<int>? BeforeQuit;
     public bool Installed => true;
     public int? MainPid() => MainRunning ? MainPidValue : null;
     public int? PidUsing(string dataFolder) => Running.TryGetValue(dataFolder, out int pid) ? pid : null;
@@ -2069,7 +2433,13 @@ sealed class FakeChatGPT : IChatGPTControl
 
     public bool Quit(int pid, TimeSpan timeout)
     {
-        if (pid == MainPidValue) throw new InvalidOperationException("The main ChatGPT must never be quit.");
+        BeforeQuit?.Invoke(pid);
+        if (pid == MainPidValue)
+        {
+            if (!AllowMainQuit) throw new InvalidOperationException("Main quit without an explicit request.");
+            MainRunning = false;
+            return true;
+        }
         var entry = Running.FirstOrDefault(e => e.Value == pid);
         if (entry.Key == null) return true;
         if (Stuck.Contains(entry.Key)) return false;
@@ -2078,13 +2448,15 @@ sealed class FakeChatGPT : IChatGPTControl
     }
 
     public int MainLaunches;
-    public void LaunchMain() { MainLaunches++; MainRunning = true; }
+    public readonly List<bool> NewChatRequests = new();
+    public void LaunchMain(bool newChat = false) { NewChatRequests.Add(newChat); MainLaunches++; MainRunning = true; }
 
     /// <summary>Whether the account's chats were linked to the main ChatGPT's when each copy started.</summary>
     public readonly List<bool> LinkedAtLaunch = new();
 
-    public void LaunchAccount(string codexHome, string dataFolder)
+    public void LaunchAccount(string codexHome, string dataFolder, bool newChat = false)
     {
+        NewChatRequests.Add(newChat);
         Launches.Add((codexHome, dataFolder));
         LinkedAtLaunch.Add(Junction.IsLink(Path.Combine(codexHome, "sessions")));
         if (!FailToStart && !Running.ContainsKey(dataFolder)) Running[dataFolder] = nextPid++;
